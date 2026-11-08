@@ -1004,8 +1004,7 @@ class DartsForecastingModel(CENetBase):
         if datamodule is not None:
             return datamodule
         if (
-            hasattr(self, "trainer")
-            and self.trainer is not None
+            getattr(self, "_trainer", None) is not None
             and getattr(self.trainer, "datamodule", None) is not None
         ):
             return self.trainer.datamodule

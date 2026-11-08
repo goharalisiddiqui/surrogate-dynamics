@@ -1,5 +1,4 @@
 import inspect
-import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -7,19 +6,13 @@ import ase
 import numpy as np
 import torch
 import torch.nn as nn
-import yaml
 from darts import TimeSeries
-from torch.utils.data import DataLoader
 
-from collective_encoder.common.registry import get_module, register
-from collective_encoder.datamodules.coordinates import CoordinatesDataModule
+from collective_encoder.common.registry import get_module
 from collective_encoder.datareaders.base import BaseDataReader
-from collective_encoder.datareaders.processors.chunk import ChunkProcessor
 from collective_encoder.datasets.base import BaseDataset
 from collective_encoder.datasets.resolver import get_dataset_cls_dl
-from surrogate_dynamics.datamodules.atomistic_trajectory import (
-    AtomisticTrajectoryDataModule,
-)
+
 from surrogate_dynamics.datasets.darts_timeseries import DartsTimeseriesDataset
 from surrogate_dynamics.utils import (
     get_model_dtype,

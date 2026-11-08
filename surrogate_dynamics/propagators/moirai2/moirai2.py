@@ -11,6 +11,7 @@ from jaxtyping import Bool, Float, Int
 
 from collective_encoder.common.registry import get_module
 from collective_encoder.models.neural_nets.base import CENetBase
+from surrogate_dynamics.finetuning import apply_lora_to_module
 from surrogate_dynamics.propagators.moirai2.modules.imputation import CausalMeanImputation
 from surrogate_dynamics.propagators.moirai2.modules.moirai2 import Moirai2Module
 
@@ -47,6 +48,9 @@ class Moirai2(CENetBase):
         "num_predict_token": 1,
         "quantile_levels": (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9),
         "prediction_type": "autoregressive",
+        "lora": False,
+        "lora_args": None,
+        "freeze_backbone": False,
     })
 
     _AUTOREGRESSIVE_TYPES = ("autoregressive", "autoregressive_rollout", "rollout")
@@ -74,6 +78,18 @@ class Moirai2(CENetBase):
             if hasattr(datamodule, "get_any_dataset")
             else None
         )
+        if any_ds is not None:
+            if (
+                out_args.get("context_length") is None
+                and getattr(any_ds, "context_length", None) is not None
+            ):
+                out_args["context_length"] = int(any_ds.context_length)
+            if (
+                out_args.get("prediction_length") is None
+                and getattr(any_ds, "prediction_length", None) is not None
+            ):
+                out_args["prediction_length"] = int(any_ds.prediction_length)
+
         if any_ds is not None and hasattr(any_ds, "get_feature_dims"):
             dims = any_ds.get_feature_dims()
             if out_args.get("target_dim") is None:
@@ -105,7 +121,9 @@ class Moirai2(CENetBase):
             self.norm_error()
 
         self._validate_prediction_type()
+        self._validate_lora_config()
         self._rollout_context: Optional[torch.Tensor] = None
+        self._in_validation: bool = False
 
         pretrained_ckpt = self.pretrain_weights
         if pretrained_ckpt is None:
@@ -131,12 +149,98 @@ class Moirai2(CENetBase):
         }
         self.test_metrics = self.metrics.copy()
 
-    def _get_train_params(self):
+    def _validate_lora_config(self) -> None:
+        """
+        Validate that LoRA fine-tuning or backbone freezing is only requested when
+        loading a pretrained model via ``pretrain_weights`` and that
+        ``prediction_type`` is not set to autoregressive rollout.
+
+        Raises
+        ------
+        ValueError
+            If ``lora=True``, ``lora_args`` is provided, or ``freeze_backbone=True``
+            when ``pretrain_weights`` is ``None``, or when ``prediction_type`` is
+            autoregressive.
+        """
+        is_finetuning = bool(
+            self.lora or self.lora_args is not None or self.freeze_backbone
+        )
+        if is_finetuning and self.pretrain_weights is None:
+            self.raise_error(
+                "LoRA fine-tuning (lora=True / lora_args) and freeze_backbone can "
+                "only be used when loading a pretrained model ('pretrain_weights' "
+                "must be specified)."
+            )
+        if is_finetuning and self._is_autoregressive():
+            self.raise_error(
+                "Autoregressive rollout (prediction_type='autoregressive') cannot be "
+                "used during LoRA fine-tuning. Please set "
+                "prediction_type='teacher_forced' when fine-tuning."
+            )
+
+    def _get_train_params(self) -> List[torch.nn.Parameter]:
+        """
+        Return all trainable parameters (``requires_grad=True``) from the model and
+        its loss modules.
+
+        Returns
+        -------
+        list of torch.nn.Parameter
+            Parameters to pass to the optimizer.
+
+        Raises
+        ------
+        ValueError
+            If no parameters have ``requires_grad=True``.
+        """
         params_from_losses = []
         for loss in self.losses.values():
             if hasattr(loss, "parameters"):
                 params_from_losses.extend(loss.parameters())
-        return list(self.parameters()) + params_from_losses
+        all_params = list(self.parameters()) + params_from_losses
+        trainable_params = [p for p in all_params if p.requires_grad]
+        if len(trainable_params) == 0:
+            self.raise_error(
+                "Moirai2 has no trainable parameters (all parameters have "
+                "requires_grad=False)."
+            )
+        return trainable_params
+
+    def _apply_lora_or_freeze(self) -> None:
+        """
+        Apply LoRA adapters to ``self.propagator`` when ``self.lora`` is ``True``,
+        or freeze the transformer encoder backbone when ``self.freeze_backbone`` is
+        ``True``.
+        """
+        if self.lora:
+            lora_cfg = dict(self.lora_args or {})
+            summary = apply_lora_to_module(
+                self.propagator,
+                r=int(lora_cfg.get("r", 8)),
+                alpha=float(lora_cfg.get("alpha", 16.0)),
+                dropout=float(lora_cfg.get("dropout", 0.0)),
+                target_modules=lora_cfg.get("target_modules", None),
+                trainable_modules=lora_cfg.get("trainable_modules", None),
+            )
+            self.lora_summary = summary
+            self.log_info(
+                f"Applied LoRA to Moirai2: wrapped {len(summary['replaced_layers'])} "
+                f"Linear layers (r={lora_cfg.get('r', 8)}, alpha={lora_cfg.get('alpha', 16.0)}), "
+                f"unfrozen modules={summary['unfrozen_modules']}, "
+                f"trainable params={summary['trainable_params']:,} / "
+                f"{summary['total_params']:,} ({summary['trainable_pct']:.2f}%)."
+            )
+        elif self.freeze_backbone:
+            for param in self.propagator.encoder.parameters():
+                param.requires_grad = False
+            trainable_params = sum(
+                p.numel() for p in self.propagator.parameters() if p.requires_grad
+            )
+            total_params = sum(p.numel() for p in self.propagator.parameters())
+            self.log_info(
+                f"Froze Moirai2 encoder backbone: trainable params="
+                f"{trainable_params:,} / {total_params:,}."
+            )
 
     def _init_propagator(self):
         pretrained_ckpt = self.pretrain_weights
@@ -161,6 +265,8 @@ class Moirai2(CENetBase):
                 "quantile_levels": tuple(self.quantile_levels),
             }
             self.propagator = Moirai2Module(**prop_kwargs)
+
+        self._apply_lora_or_freeze()
 
     # ------------------------------------------------------------------
     # Normalization
@@ -1236,7 +1342,11 @@ class Moirai2(CENetBase):
             past_observed_feat_dynamic_real=past_observed_feat_dynamic_real,
         )
 
-        if not self.training and self._is_autoregressive():
+        if (
+            not self.training
+            and not getattr(self, "_in_validation", False)
+            and self._is_autoregressive()
+        ):
             quantile_preds = self._forward_autoregressive(parsed)
         else:
             quantile_preds = self._forward_quantiles(
@@ -1373,14 +1483,27 @@ class Moirai2(CENetBase):
         if datamodule is not None:
             return datamodule
         if (
-            hasattr(self, "trainer")
-            and self.trainer is not None
+            getattr(self, "_trainer", None) is not None
             and getattr(self.trainer, "datamodule", None) is not None
         ):
             return self.trainer.datamodule
         if getattr(self, "datamodule", None) is not None:
             return self.datamodule
         return None
+
+    def on_validation_epoch_start(self) -> None:
+        """
+        Mark validation stage active and reset autoregressive rollout context.
+        """
+        self._in_validation = True
+        self._rollout_context = None
+
+    def on_validation_epoch_end(self) -> None:
+        """
+        Mark validation stage complete and reset autoregressive rollout context.
+        """
+        self._in_validation = False
+        self._rollout_context = None
 
     def _plot_test_start(self) -> None:
         """
@@ -1394,6 +1517,16 @@ class Moirai2(CENetBase):
         """
         self._rollout_context = None
         dm = self._resolve_datamodule()
+        if (
+            self._is_autoregressive()
+            and dm is not None
+            and getattr(dm, "sequential", True) is False
+        ):
+            self.raise_error(
+                "Autoregressive rollout (prediction_type='autoregressive') requires a "
+                "sequential datamodule (sequential=True), but the loaded datamodule "
+                "has sequential=False."
+            )
         ds = (
             dm.get_any_dataset()
             if (dm is not None and hasattr(dm, "get_any_dataset"))
