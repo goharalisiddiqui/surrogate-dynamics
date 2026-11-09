@@ -7,7 +7,7 @@ name = "surrogate_dynamics"
 version = "0.1.0"
 description = "A machine learning framework for creating surrogate models that predict dynamics of molecular systems"
 readme = "README.md"
-requires-python = ">=3.10,<3.14"
+requires-python = ">=3.11,<3.14"
 license = {text = "MIT"}
 authors = [
     {name = "Gohar Ali Siddiqui", email = "goharalisiddiqui@gmail.com"},
@@ -18,7 +18,6 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -30,7 +29,7 @@ classifiers = [
 dependencies = [
     "collective-encoder",
     "gslibs @ git+https://github.com/goharalisiddiqui/gslibs.git",
-    "darts==0.47.0",
+    "darts==0.48.1",
     "datasets~=5.1.0",
     "huggingface_hub>=0.23.0",
     "einops==0.7.*",

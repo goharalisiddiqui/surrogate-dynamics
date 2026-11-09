@@ -1,10 +1,17 @@
 import importlib
+import inspect
 import pkgutil
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
 import torch.nn.functional as F
+from darts.models.forecasting.foundation_model import FoundationModel
+from darts.utils.data.torch_datasets.utils import (
+    ModuleStage,
+    PLModuleInput,
+    TorchTrainingSample,
+)
 from torch import nn
 from tqdm import tqdm
 
@@ -12,6 +19,10 @@ from collective_encoder import TENSOR_PRECISION
 from collective_encoder.common.registry import get_module
 from collective_encoder.models.neural_nets.base import CENetBase
 from gslibs.utils.common import get_init_args, get_required_init_args
+from surrogate_dynamics.finetuning.lora import (
+    DEFAULT_LORA_TARGET_MODULES,
+    apply_lora_to_module,
+)
 from surrogate_dynamics.likelihoods.resolver import likelihood_resolver
 
 
@@ -73,6 +84,9 @@ class DartsForecastingModel(CENetBase):
         "loss_fn": nn.MSELoss(),
         "inference_settings": None,
         "prediction_type": "autoregressive",
+        "lora": False,
+        "lora_args": None,
+        "freeze_backbone": False,
     })
 
     _AUTOREGRESSIVE_TYPES = ("autoregressive", "autoregressive_rollout", "rollout")
@@ -189,18 +203,145 @@ class DartsForecastingModel(CENetBase):
 
     def _get_train_params(self) -> List[nn.Parameter]:
         """
-        Collect trainable parameters from the model and any parameterized loss modules.
+        Collect trainable parameters (`requires_grad=True`) from the model and any
+        parameterized loss modules.
 
         Returns
         -------
         list of torch.nn.Parameter
-            All parameters to pass to the optimizer.
+            All trainable parameters to pass to the optimizer.
         """
         params_from_losses: List[nn.Parameter] = []
         for loss in self.losses.values():
             if hasattr(loss, "parameters"):
                 params_from_losses.extend(loss.parameters())
-        return list(self.parameters()) + params_from_losses
+        all_params = list(self.parameters()) + params_from_losses
+        return [p for p in all_params if p.requires_grad]
+
+    _LOADING_FROM_CHECKPOINT: bool = False
+
+    @classmethod
+    def load_from_checkpoint(cls, *args, **kwargs):
+        """
+        Load a :class:`DartsForecastingModel` checkpoint while allowing test-time
+        overrides such as ``prediction_type='autoregressive'`` on a LoRA-finetuned
+        model.
+        """
+        cls._LOADING_FROM_CHECKPOINT = True
+        try:
+            return super().load_from_checkpoint(*args, **kwargs)
+        finally:
+            cls._LOADING_FROM_CHECKPOINT = False
+
+    def on_fit_start(self) -> None:
+        """
+        Validate at the start of training that autoregressive rollout is not enabled
+        during LoRA fine-tuning or backbone freezing.
+        """
+        super().on_fit_start()
+        use_lora = bool(self.lora) or bool(self.lora_args)
+        if (use_lora or bool(self.freeze_backbone)) and self._is_autoregressive():
+            self.raise_error(
+                f"Autoregressive rollout (prediction_type='{self.prediction_type}') "
+                "cannot be used during model fine-tuning because training batches "
+                "are shuffled and multi-quantile losses are computed per window. "
+                "Set prediction_type='teacher_forced'."
+            )
+
+    def _validate_lora_config(self, model_cls: type) -> None:
+        """
+        Validate that LoRA fine-tuning or backbone freezing is only used with
+        pretrained Darts :class:`~darts.models.forecasting.foundation_model.FoundationModel`
+        classes and with ``prediction_type='teacher_forced'``.
+
+        Parameters
+        ----------
+        model_cls : type
+            Resolved Darts forecasting model class.
+
+        Raises
+        ------
+        ValueError
+            If ``lora=True``, ``lora_args`` is non-empty, or ``freeze_backbone=True``
+            when ``model_cls`` is not a subclass of ``FoundationModel``, or when
+            ``prediction_type`` is set to an autoregressive mode during training
+            initialization.
+        """
+        use_lora = bool(self.lora) or bool(self.lora_args)
+        if use_lora or bool(self.freeze_backbone):
+            if not issubclass(model_cls, FoundationModel):
+                self.raise_error(
+                    f"LoRA fine-tuning (lora=True / lora_args) and freeze_backbone "
+                    f"can only be used with pretrained Darts FoundationModel classes "
+                    f"(e.g. 'TimesFM3Model', 'TimesFM2p5Model', 'Chronos2Model'), "
+                    f"got '{self.darts_model_name}'."
+                )
+            if self._is_autoregressive() and not getattr(
+                self, "_LOADING_FROM_CHECKPOINT", False
+            ):
+                self.raise_error(
+                    f"Autoregressive rollout (prediction_type='{self.prediction_type}') "
+                    "cannot be used during model fine-tuning because training batches "
+                    "are shuffled and multi-quantile losses are computed per window. "
+                    "Set prediction_type='teacher_forced'."
+                )
+
+    def _apply_lora_or_freeze(self) -> None:
+        """
+        Apply Low-Rank Adaptation (LoRA) or backbone freezing to ``self.propagator``
+        after pretrained weights have been loaded.
+        """
+        use_lora = bool(self.lora) or bool(self.lora_args)
+        if use_lora:
+            lora_cfg = dict(self.lora_args or {})
+            r = int(lora_cfg.get("r", 8))
+            alpha = float(lora_cfg.get("alpha", 16.0))
+            dropout = float(lora_cfg.get("dropout", 0.0))
+            target_modules = lora_cfg.get(
+                "target_modules", DEFAULT_LORA_TARGET_MODULES
+            )
+            trainable_modules = lora_cfg.get("trainable_modules", None)
+
+            lora_summary = apply_lora_to_module(
+                self.propagator,
+                r=r,
+                alpha=alpha,
+                dropout=dropout,
+                target_modules=target_modules,
+                trainable_modules=trainable_modules,
+            )
+            self.propagator.to(dtype=TENSOR_PRECISION)
+            self.log_info(
+                f"Applied LoRA (r={r}, alpha={alpha}, dropout={dropout}) to "
+                f"{self.darts_model_name} ({type(self.propagator).__name__}): "
+                f"trainable_params={lora_summary['trainable_params']:,} / "
+                f"{lora_summary['total_params']:,} "
+                f"({lora_summary['trainable_pct']:.2f}%), "
+                f"replaced_layers={len(lora_summary['replaced_layers'])}, "
+                f"unfrozen_modules={lora_summary['unfrozen_modules']}"
+            )
+        elif bool(self.freeze_backbone):
+            for param in self.propagator.parameters():
+                param.requires_grad = False
+            for head_name in (
+                "pre_transformer_resblock",
+                "output_head",
+                "tokenizer",
+                "output_projection_point",
+                "output_projection_quantiles",
+            ):
+                head_mod = getattr(self.propagator, head_name, None)
+                if isinstance(head_mod, nn.Module):
+                    for param in head_mod.parameters():
+                        param.requires_grad = True
+            trainable_params = sum(
+                p.numel() for p in self.propagator.parameters() if p.requires_grad
+            )
+            total_params = sum(p.numel() for p in self.propagator.parameters())
+            self.log_info(
+                f"Froze {self.darts_model_name} backbone: "
+                f"trainable_params={trainable_params:,} / {total_params:,}"
+            )
 
     # ------------------------------------------------------------------
     # Darts Model Discovery & Initialization
@@ -253,16 +394,18 @@ class DartsForecastingModel(CENetBase):
                 f"{missing_args}. Please provide these arguments in 'darts_model_args'."
             )
 
-    def _build_dummy_train_sample(self) -> Tuple[Optional[np.ndarray], ...]:
+    def _build_dummy_train_sample(self) -> TorchTrainingSample:
         """
-        Construct a 6-tuple ``train_sample`` of dummy NumPy arrays with the configured
-        chunk lengths and feature dimensions for Darts ``_init_model()``.
+        Construct a :class:`~darts.utils.data.torch_datasets.utils.TorchTrainingSample`
+        of dummy NumPy arrays with the configured chunk lengths and feature dimensions
+        for Darts ``_init_model()``.
 
         Returns
         -------
-        tuple of (numpy.ndarray or None)
-            ``(past_target, past_covariate, historic_future_covariate, future_covariate,
-            static_covariates, future_target)``.
+        TorchTrainingSample
+            Dummy training sample with ``past_target``, ``past_covariates``,
+            ``historic_future_covariates``, ``future_covariates``,
+            ``static_covariates``, and ``future_target``.
         """
         np_dtype = (
             np.float64 if TENSOR_PRECISION == torch.float64 else np.float32
@@ -288,13 +431,13 @@ class DartsForecastingModel(CENetBase):
             np.zeros((1, d_static), dtype=np_dtype) if d_static > 0 else None
         )
         future_target = np.zeros((t_out, d_target), dtype=np_dtype)
-        return (
-            past_target,
-            past_cov,
-            hist_fut_cov,
-            fut_cov,
-            static_cov,
-            future_target,
+        return TorchTrainingSample(
+            past_target=past_target,
+            past_covariates=past_cov,
+            historic_future_covariates=hist_fut_cov,
+            future_covariates=fut_cov,
+            static_covariates=static_cov,
+            future_target=future_target,
         )
 
     def _resolve_likelihood(self) -> Optional[Any]:
@@ -334,17 +477,33 @@ class DartsForecastingModel(CENetBase):
         PyTorch ``PLForecastingModule`` as ``self.propagator``.
         """
         model_cls = self._find_darts_model()
+        self._validate_lora_config(model_cls)
         self._check_model_args(model_cls)
 
         model_args = get_init_args(model_cls)
-        model_kwargs = {
-            arg: self.darts_model_args.get(arg)
-            for arg in model_args
-            if arg in self.darts_model_args
-        }
+        accepts_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD
+            for p in inspect.signature(model_cls.__init__).parameters.values()
+        )
+        if accepts_var_kw:
+            model_kwargs = dict(self.darts_model_args or {})
+            model_kwargs.pop("likelihood_args", None)
+            model_kwargs.pop("target_dim", None)
+        else:
+            model_kwargs = {
+                arg: self.darts_model_args.get(arg)
+                for arg in model_args
+                if arg in self.darts_model_args
+            }
+
+        if (
+            bool(self.lora) or bool(self.lora_args) or bool(self.freeze_backbone)
+        ) and issubclass(model_cls, FoundationModel):
+            model_kwargs.setdefault("enable_finetuning", True)
+
         if self.likelihood is not None:
             model_kwargs["likelihood"] = self.likelihood
-            if "loss_fn" in model_args:
+            if "loss_fn" in model_args or accepts_var_kw:
                 model_kwargs["loss_fn"] = None
         elif (
             "loss_fn" in model_args
@@ -374,6 +533,7 @@ class DartsForecastingModel(CENetBase):
         self.propagator: nn.Module = self.forecast_model._init_model().to(
             dtype=TENSOR_PRECISION
         )
+        self._apply_lora_or_freeze()
 
     # ------------------------------------------------------------------
     # Normalization
@@ -648,14 +808,29 @@ class DartsForecastingModel(CENetBase):
         ):
             self.propagator.batch_size_last = -1
 
-        return self.propagator._produce_train_output((
-            past_target,
-            past_cov,
-            hist_fut_cov,
-            fut_cov,
-            static_cov,
-            future_target if self.training else None,
-        ))
+        has_ft_likelihood = (
+            getattr(self.propagator, "_finetuning_likelihood", None) is not None
+        )
+        if self.training or (
+            getattr(self, "_in_validation", False) and has_ft_likelihood
+        ):
+            stage = ModuleStage.TRAIN
+        elif getattr(self, "_in_validation", False):
+            stage = ModuleStage.VALIDATE
+        else:
+            stage = ModuleStage.PREDICT
+
+        x_in = PLModuleInput(
+            past_target=past_target,
+            past_covariates=past_cov,
+            historic_future_covariates=hist_fut_cov,
+            future_covariates=fut_cov,
+            static_covariates=static_cov,
+            future_target=future_target if self.training else None,
+            stage=stage,
+        )
+        out = self.propagator(x_in)
+        return out.prediction if hasattr(out, "prediction") else out
 
     def _parse_forward_inputs(
         self, data: Union[Dict[str, torch.Tensor], torch.Tensor]
@@ -939,6 +1114,14 @@ class DartsForecastingModel(CENetBase):
                 loss, loss_meta = loss_res
                 return loss, loss_meta
             return loss_res, {}
+        elif (
+            getattr(self.propagator, "_finetuning_likelihood", None) is not None
+            and prop_out.ndim == 4
+            and prop_out.shape[-1] > 1
+        ):
+            ft_likelihood = self.propagator._finetuning_likelihood
+            loss = ft_likelihood.compute_loss(prop_out, future_target, None)
+            return loss, {}
         else:
             pred = (
                 prop_out.squeeze(-1)
@@ -1038,6 +1221,17 @@ class DartsForecastingModel(CENetBase):
         """
         self._rollout_context = None
         dm = self._resolve_datamodule()
+        if (
+            self._is_autoregressive()
+            and dm is not None
+            and not getattr(dm, "sequential", True)
+        ):
+            self.log_warn(
+                f"Autoregressive rollout (prediction_type='{self.prediction_type}') is "
+                "running on a DataModule with sequential=False: rollout predictions are "
+                "generated continuously from the first context window, so frame-wise "
+                "test_mae_prop is compared against non-sequential windows."
+            )
         ds = (
             dm.get_any_dataset()
             if (dm is not None and hasattr(dm, "get_any_dataset"))

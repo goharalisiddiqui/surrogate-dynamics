@@ -79,15 +79,9 @@ class Moirai2(CENetBase):
             else None
         )
         if any_ds is not None:
-            if (
-                out_args.get("context_length") is None
-                and getattr(any_ds, "context_length", None) is not None
-            ):
+            if getattr(any_ds, "context_length", None) is not None:
                 out_args["context_length"] = int(any_ds.context_length)
-            if (
-                out_args.get("prediction_length") is None
-                and getattr(any_ds, "prediction_length", None) is not None
-            ):
+            if getattr(any_ds, "prediction_length", None) is not None:
                 out_args["prediction_length"] = int(any_ds.prediction_length)
 
         if any_ds is not None and hasattr(any_ds, "get_feature_dims"):
@@ -149,18 +143,48 @@ class Moirai2(CENetBase):
         }
         self.test_metrics = self.metrics.copy()
 
+    _LOADING_FROM_CHECKPOINT: bool = False
+
+    @classmethod
+    def load_from_checkpoint(cls, *args, **kwargs):
+        """
+        Load a :class:`Moirai2` checkpoint while allowing test-time overrides
+        such as ``prediction_type='autoregressive'`` on a LoRA-finetuned model.
+        """
+        cls._LOADING_FROM_CHECKPOINT = True
+        try:
+            return super().load_from_checkpoint(*args, **kwargs)
+        finally:
+            cls._LOADING_FROM_CHECKPOINT = False
+
+    def on_fit_start(self) -> None:
+        """
+        Validate at the start of training that autoregressive rollout is not enabled
+        during LoRA fine-tuning or backbone freezing.
+        """
+        super().on_fit_start()
+        is_finetuning = bool(
+            self.lora or self.lora_args is not None or self.freeze_backbone
+        )
+        if is_finetuning and self._is_autoregressive():
+            self.raise_error(
+                "Autoregressive rollout (prediction_type='autoregressive') cannot be "
+                "used during LoRA fine-tuning. Please set "
+                "prediction_type='teacher_forced' when fine-tuning."
+            )
+
     def _validate_lora_config(self) -> None:
         """
         Validate that LoRA fine-tuning or backbone freezing is only requested when
         loading a pretrained model via ``pretrain_weights`` and that
-        ``prediction_type`` is not set to autoregressive rollout.
+        ``prediction_type`` is not set to autoregressive rollout during training.
 
         Raises
         ------
         ValueError
             If ``lora=True``, ``lora_args`` is provided, or ``freeze_backbone=True``
             when ``pretrain_weights`` is ``None``, or when ``prediction_type`` is
-            autoregressive.
+            autoregressive during training initialization.
         """
         is_finetuning = bool(
             self.lora or self.lora_args is not None or self.freeze_backbone
@@ -171,7 +195,11 @@ class Moirai2(CENetBase):
                 "only be used when loading a pretrained model ('pretrain_weights' "
                 "must be specified)."
             )
-        if is_finetuning and self._is_autoregressive():
+        if (
+            is_finetuning
+            and self._is_autoregressive()
+            and not getattr(self, "_LOADING_FROM_CHECKPOINT", False)
+        ):
             self.raise_error(
                 "Autoregressive rollout (prediction_type='autoregressive') cannot be "
                 "used during LoRA fine-tuning. Please set "
@@ -1522,10 +1550,11 @@ class Moirai2(CENetBase):
             and dm is not None
             and getattr(dm, "sequential", True) is False
         ):
-            self.raise_error(
-                "Autoregressive rollout (prediction_type='autoregressive') requires a "
-                "sequential datamodule (sequential=True), but the loaded datamodule "
-                "has sequential=False."
+            self.log_warn(
+                "Autoregressive rollout (prediction_type='autoregressive') is running "
+                "on a DataModule with sequential=False: rollout predictions are "
+                "generated continuously from the first context window, so frame-wise "
+                "test_mae_prop is compared against non-sequential windows."
             )
         ds = (
             dm.get_any_dataset()

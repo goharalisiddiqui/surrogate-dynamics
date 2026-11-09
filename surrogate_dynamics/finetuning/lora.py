@@ -10,6 +10,11 @@ DEFAULT_LORA_TARGET_MODULES: List[str] = [
     "k_proj",
     "v_proj",
     "out_proj",
+    "query_proj",
+    "key_proj",
+    "value_proj",
+    "qkv_proj",
+    "out",
 ]
 
 
