@@ -6,8 +6,17 @@ output_to_file: False
 save_checkpoint: False
 save_serial_model: False
 
-datamodule_args:
-  sequential: true
+load_model: null
+load_datamodule: null
 
-inference_args:
-    predict_steps: 100
+model_type: null
+model_args: {}
+network_type: null
+network_args: {}
+
+predict_steps: 1000
+
+likelihood: null
+likelihood_args: null
+
+test_plotters: null

@@ -1,16 +1,9 @@
-# Debug configuration for collective-encoder
+# Debug configuration for surrogate-dynamics predictor
 # These values override the main config when --debug is set
 
-nepochs: 2
 nexp: 0
-outfolder: "debug_trainer"
+outfolder: "debug_predictor"
 overwrite: true
-wandb: False
-output_to_file: True
-nogpu: True
-export_latent: False
-save_checkpoint: False
-save_serial_model: False
+output_to_file: false
 
-inference_args:
-  predict_steps: 100
+predict_steps: 100

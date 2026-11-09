@@ -12,14 +12,15 @@ from jaxtyping import Bool, Float, Int
 from collective_encoder.common.registry import get_module
 from collective_encoder.models.neural_nets.base import CENetBase
 from surrogate_dynamics.finetuning import apply_lora_to_module
+from surrogate_dynamics.propagators.base import AutoregressivePropagatorBase
 from surrogate_dynamics.propagators.moirai2.modules.imputation import CausalMeanImputation
 from surrogate_dynamics.propagators.moirai2.modules.moirai2 import Moirai2Module
 
 
-class Moirai2(CENetBase):
+class Moirai2(AutoregressivePropagatorBase):
     """
     Moirai2 time-series foundation model propagator integrated with
-    :class:`~collective_encoder.models.neural_nets.base.CENetBase`.
+    :class:`~surrogate_dynamics.propagators.base.AutoregressivePropagatorBase`.
 
     Compatible with :class:`~surrogate_dynamics.datasets.darts_timeseries.DartsTimeseriesDataset`
     and :class:`~surrogate_dynamics.datamodules.timeseries.base.TimeseriesDataModule`.
@@ -32,7 +33,7 @@ class Moirai2(CENetBase):
         "target_dim",
         "context_length",
     ]
-    _OPTIONAL_ARGS = CENetBase._OPTIONAL_ARGS.copy()
+    _OPTIONAL_ARGS = AutoregressivePropagatorBase._OPTIONAL_ARGS.copy()
     _OPTIONAL_ARGS.update({
         "feat_dynamic_real_dim": 0,
         "past_feat_dynamic_real_dim": 0,
@@ -134,6 +135,12 @@ class Moirai2(CENetBase):
                 )
 
         self._init_propagator()
+
+        if self.likelihood is not None:
+            l_args = dict(self.likelihood_args or {})
+            if "quantiles" not in l_args:
+                l_args.setdefault("quantiles", list(self.propagator.quantile_levels))
+            self.set_likelihood(self.likelihood, l_args)
 
         self.losses = {
             "loss_prop": self.loss_prop,
@@ -1266,6 +1273,62 @@ class Moirai2(CENetBase):
         """
         return str(self.prediction_type).strip().lower() in self._AUTOREGRESSIVE_TYPES
 
+    def get_context_length(self) -> int:
+        """Return the required past context length."""
+        return int(self.context_length)
+
+    def get_prediction_length(self) -> int:
+        """Return the prediction horizon length."""
+        return int(self.prediction_length)
+
+    def _rollout_step(self, context: torch.Tensor, **kwargs) -> torch.Tensor:
+        """
+        Execute one forecasting step on the context window and return raw output in
+        Darts layout ``(batch, time, components, quantiles)``.
+        """
+        cur_obs = ~torch.isnan(context)
+        cur_pad = torch.zeros(
+            context.shape[:2],
+            dtype=torch.bool,
+            device=context.device,
+        )
+        step_q_preds = self._forward_quantiles(
+            past_target=context,
+            past_observed_target=cur_obs,
+            past_is_pad=cur_pad,
+            future_target=None,
+            future_observed_target=None,
+            future_is_pad=None,
+            feat_dynamic_real=kwargs.get("feat_dynamic_real"),
+            observed_feat_dynamic_real=kwargs.get("observed_feat_dynamic_real"),
+            past_feat_dynamic_real=kwargs.get("past_feat_dynamic_real"),
+            past_observed_feat_dynamic_real=kwargs.get("past_observed_feat_dynamic_real"),
+        )
+        return rearrange(step_q_preds, "b q t c -> b t c q")
+
+    def _default_point_prediction(self, raw: torch.Tensor) -> torch.Tensor:
+        """Extract the median point prediction from raw quantile output."""
+        if raw.ndim == 4:
+            q_levels = list(self.propagator.quantile_levels)
+            if 0.5 in q_levels:
+                med_idx = q_levels.index(0.5)
+            else:
+                med_idx = len(q_levels) // 2
+            return raw[..., med_idx]
+        return raw
+
+    def set_likelihood(
+        self,
+        likelihood: Union[str, Dict[str, Any], Any],
+        likelihood_args: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Override or set likelihood, defaulting quantiles to model quantile levels."""
+        l_args = dict(likelihood_args or {})
+        if hasattr(self, "propagator") and getattr(self.propagator, "quantile_levels", None) is not None:
+            if "quantiles" not in l_args:
+                l_args.setdefault("quantiles", list(self.propagator.quantile_levels))
+        super().set_likelihood(likelihood, l_args)
+
     def _forward_autoregressive(
         self,
         parsed: Dict[str, Optional[torch.Tensor]],
@@ -1276,7 +1339,7 @@ class Moirai2(CENetBase):
         Starts from ``self._rollout_context`` (when continuing across evaluation
         batches) or the initial context window ``parsed['past_target'][0:1]``, and
         iteratively predicts ``prediction_length`` steps at a time, sliding the
-        context window forward using the model's own median point predictions.
+        context window forward using the model's own sampled or median predictions.
 
         Parameters
         ----------
@@ -1306,19 +1369,8 @@ class Moirai2(CENetBase):
 
         step_quantile_preds: List[torch.Tensor] = []
         for b in range(batch_size):
-            cur_obs = ~torch.isnan(cur_context)
-            cur_pad = torch.zeros(
-                cur_context.shape[:2],
-                dtype=torch.bool,
-                device=cur_context.device,
-            )
-            step_q_preds = self._forward_quantiles(
-                past_target=cur_context,
-                past_observed_target=cur_obs,
-                past_is_pad=cur_pad,
-                future_target=None,
-                future_observed_target=None,
-                future_is_pad=None,
+            step_raw = self._rollout_step(
+                cur_context,
                 feat_dynamic_real=(
                     feat_dyn[b : b + 1] if feat_dyn is not None else None
                 ),
@@ -1334,9 +1386,10 @@ class Moirai2(CENetBase):
                     else None
                 ),
             )
+            step_q_preds = rearrange(step_raw, "b t c q -> b q t c")
             step_quantile_preds.append(step_q_preds)
 
-            step_point_pred = self._extract_point_prediction(step_q_preds).to(
+            step_point_pred = self._sample_next(step_raw).to(
                 device=cur_context.device, dtype=cur_context.dtype
             )
             cur_context = torch.cat([cur_context, step_point_pred], dim=1)[

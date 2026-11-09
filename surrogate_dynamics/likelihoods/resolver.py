@@ -1,4 +1,5 @@
 import importlib
+import inspect
 import pkgutil
 from typing import Any, Dict, Optional, Union
 
@@ -181,10 +182,28 @@ def likelihood_resolver(
 
     likelihood_class = _find_likelihood_class(str(likelihood_name))
 
+    sig = inspect.signature(likelihood_class.__init__)
+    param_names = set(sig.parameters.keys())
+    accepts_var_kw = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
     init_kwargs = _DEFAULT_ARGS.get(str(likelihood_name), {}).copy()
     for k, v in merged_args.items():
         if v is not None or k not in init_kwargs:
             init_kwargs[k] = v
+
+    if "args" in param_names:
+        # Pass likelihood_args as args to the likelihood class when it is initialized
+        if "args" in merged_args and isinstance(merged_args["args"], dict):
+            init_kwargs["args"] = merged_args["args"]
+        else:
+            init_kwargs["args"] = dict(merged_args)
+
+    if not accepts_var_kw:
+        init_kwargs = {
+            k: v for k, v in init_kwargs.items() if k in param_names
+        }
 
     return likelihood_class(**init_kwargs)
 

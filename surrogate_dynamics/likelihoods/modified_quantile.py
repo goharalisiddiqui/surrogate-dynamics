@@ -1,23 +1,224 @@
 import os
+from typing import Any, Dict, List, Optional, Union
+
+import numpy as np
+import torch
+from ase.data import covalent_radii
 from darts.utils.likelihood_models import QuantileRegression
 from torch.nn.functional import pairwise_distance
 
-from ase.data import covalent_radii
+from collective_encoder.common.config_check import validate_required_fields
 
-import torch
-from typing import Optional
+
+def _sample_quantiles(
+    quantiles: List[float],
+    model_output: torch.Tensor,
+    probs: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """
+    Inverse CDF linear interpolation sampling over predicted quantiles.
+
+    Parameters
+    ----------
+    quantiles : list of float
+        Quantile levels.
+    model_output : torch.Tensor
+        Model output tensor of shape ``(batch_size, n_timesteps, n_components, n_quantiles)``.
+    probs : torch.Tensor, optional
+        Sampling probabilities in ``[0, 1]``. If ``None``, drawn uniformly at random.
+
+    Returns
+    -------
+    torch.Tensor
+        Sampled tensor of shape ``(batch_size, n_timesteps, n_components)``.
+    """
+    device = model_output.device
+    num_samples, n_timesteps, n_components, n_quantiles = model_output.shape
+
+    if probs is None:
+        probs = torch.rand(
+            size=(
+                num_samples,
+                n_timesteps,
+                n_components,
+                1,
+            ),
+            device=device,
+            dtype=model_output.dtype,
+        )
+    probas = probs.unsqueeze(-2)
+    p = torch.tile(probas, (1, 1, 1, n_quantiles, 1)).transpose(4, 3)
+
+    tquantiles = torch.tensor(
+        quantiles, device=device, dtype=model_output.dtype
+    ).reshape((1, 1, 1, -1))
+    left_idx = torch.sum(p > tquantiles, dim=-1)
+    right_idx = left_idx + 1
+
+    repeat_count = [1] * n_quantiles
+    repeat_count[0] = 2
+    repeat_count[-1] = 2
+    repeat_count_tensor = torch.tensor(repeat_count, device=device)
+    shifted_output = torch.repeat_interleave(model_output, repeat_count_tensor, dim=-1)
+
+    left_value = torch.gather(shifted_output, index=left_idx, dim=-1)
+    right_value = torch.gather(shifted_output, index=right_idx, dim=-1)
+
+    ext_quantiles = [0.0] + list(quantiles) + [1.0]
+    expanded_q = torch.tile(
+        torch.tensor(ext_quantiles, device=device, dtype=model_output.dtype),
+        left_idx.shape,
+    )
+
+    left_q = torch.gather(expanded_q, index=left_idx, dim=-1)
+    right_q = torch.gather(expanded_q, index=right_idx, dim=-1)
+
+    denom = right_q - left_q
+    denom = torch.where(denom == 0.0, torch.ones_like(denom), denom)
+    weights = (probs - left_q) / denom
+    inter = left_value + weights * (right_value - left_value)
+
+    return inter.squeeze(-1)
+
+
+def fixed_variance(
+    quantiles: List[float],
+    model_output: torch.Tensor,
+    args: Optional[Dict[str, Any]],
+) -> torch.Tensor:
+    """
+    Sample predictions and add Gaussian noise with fixed variance.
+    """
+    validate_required_fields(args or {}, ["variance"])
+    variance = float(args["variance"])
+    std = torch.as_tensor(
+        variance, device=model_output.device, dtype=model_output.dtype
+    ).sqrt()
+    if args.get("use_median", False):
+        med_idx = quantiles.index(0.5) if 0.5 in quantiles else len(quantiles) // 2
+        base = model_output[..., med_idx]
+    else:
+        base = _sample_quantiles(quantiles, model_output)
+    return torch.normal(base, std.expand_as(base))
+
+
+def scaled_variance(
+    quantiles: List[float],
+    model_output: torch.Tensor,
+    args: Optional[Dict[str, Any]],
+) -> torch.Tensor:
+    """
+    Scale quantile spread around median by ``scale_factor`` then sample via inverse CDF.
+    """
+    validate_required_fields(args or {}, ["scale_factor"])
+    scale_factor = float(args["scale_factor"])
+    med_idx = quantiles.index(0.5) if 0.5 in quantiles else len(quantiles) // 2
+    med = model_output[..., med_idx : med_idx + 1]
+    scaled_output = med + (model_output - med) * scale_factor
+    return _sample_quantiles(quantiles, scaled_output)
+
+
+scaled_spread = scaled_variance
+
+
+def variance_by_dimension_mean(
+    quantiles: List[float],
+    model_output: torch.Tensor,
+    args: Optional[Dict[str, Any]],
+) -> torch.Tensor:
+    """
+    Add dimension-wise Gaussian noise parameterized by mean variances from a .npy file.
+    """
+    validate_required_fields(args or {}, ["mu_data_file"])
+    mu_data_file = args["mu_data_file"]
+    scale_factor = float(args.get("scale_factor", 1.0))
+    try:
+        mu_data = np.load(mu_data_file)
+    except FileNotFoundError:
+        raise ValueError(f"Mu data file not found at {mu_data_file}")
+    if mu_data.shape[0] != model_output.shape[2]:
+        raise ValueError(
+            f"Mu data shape {mu_data.shape} does not match model components {model_output.shape[2]}"
+        )
+    mu_data = np.clip(mu_data * scale_factor, a_min=1e-6, a_max=None)
+    sig = torch.sqrt(
+        torch.from_numpy(mu_data).to(
+            device=model_output.device, dtype=model_output.dtype
+        )
+    )
+    if args.get("use_median", False):
+        med_idx = quantiles.index(0.5) if 0.5 in quantiles else len(quantiles) // 2
+        base = model_output[..., med_idx]
+    else:
+        base = _sample_quantiles(quantiles, model_output)
+    return torch.normal(base, sig)
+
+
+def variance_by_dimension_sample(
+    quantiles: List[float],
+    model_output: torch.Tensor,
+    args: Optional[Dict[str, Any]],
+) -> torch.Tensor:
+    """
+    Add dimension-wise Gaussian noise parameterized by mu and var .npy files.
+    """
+    validate_required_fields(args or {}, ["mu_data_file", "var_data_file"])
+    mu_data_file = args["mu_data_file"]
+    var_data_file = args["var_data_file"]
+    scale_factor = float(args.get("scale_factor", 1.0))
+    try:
+        mu_data = np.load(mu_data_file)
+        var_data = np.load(var_data_file)
+    except FileNotFoundError as e:
+        raise ValueError(f"Data file not found: {e.filename}")
+    if var_data.shape != mu_data.shape:
+        raise ValueError(
+            f"Variance data shape {var_data.shape} does not match mu data shape {mu_data.shape}"
+        )
+    if mu_data.shape[0] != model_output.shape[2]:
+        raise ValueError(
+            f"Mu data shape {mu_data.shape} does not match model components {model_output.shape[2]}"
+        )
+    var = np.clip(
+        np.random.normal(mu_data, var_data) * scale_factor,
+        a_min=1e-6,
+        a_max=None,
+    )
+    sig = torch.sqrt(
+        torch.from_numpy(var).to(device=model_output.device, dtype=model_output.dtype)
+    )
+    if args.get("use_median", False):
+        med_idx = quantiles.index(0.5) if 0.5 in quantiles else len(quantiles) // 2
+        base = model_output[..., med_idx]
+    else:
+        base = _sample_quantiles(quantiles, model_output)
+    return torch.normal(base, sig)
+
+
+_REGISTRY = {
+    "fixed_variance": fixed_variance,
+    "scaled_variance": scaled_variance,
+    "scaled_spread": scaled_spread,
+    "variance_by_dimension_mean": variance_by_dimension_mean,
+    "variance_by_dimension_sample": variance_by_dimension_sample,
+}
 
 
 class ModifiedQuantileRegression(QuantileRegression):
     _IDENTIFIER = "ModifiedQuantile"
 
-    def __init__(self, quantiles: Optional[list[float]] = None, enc_ckpt: Optional[str] = None, elems: Optional[list[int]] = None, bond_connections: Optional[list[tuple[int, int]]] = None):
+    def __init__(
+        self,
+        quantiles: Optional[list[float]] = None,
+        enc_ckpt: Optional[str] = None,
+        elems: Optional[list[int]] = None,
+        bond_connections: Optional[list[tuple[int, int]]] = None,
+        args: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ):
         """
         The "likelihood" corresponding to quantile regression modified to add additional loss
-        It uses the Quantile Loss Metric for custom quantiles centered around q=0.5.
-
-        This class can be used as any other Likelihood objects even though it is not
-        representing the likelihood of a well defined distribution.
+        and configurable noise sampling strategies.
 
         Parameters
         ----------
@@ -29,6 +230,11 @@ class ModifiedQuantileRegression(QuantileRegression):
             Atomic numbers of the system atoms (required when ``enc_ckpt`` is provided).
         bond_connections : list of tuple of (int, int), optional
             Bonded atom index pairs (required when ``enc_ckpt`` is provided).
+        args : dict, optional
+            Configuration dictionary containing an optional ``"noise"`` dictionary
+            ``{'type': '<name>', 'args': {...}}``.
+        **kwargs
+            Additional keyword arguments.
         """
         if enc_ckpt is not None and elems is None:
             raise ValueError("elems must be provided if enc_ckpt is provided")
@@ -37,6 +243,17 @@ class ModifiedQuantileRegression(QuantileRegression):
                 "bond_connections must be provided if enc_ckpt is provided")
 
         super().__init__(quantiles)
+        self.args = dict(args or {})
+        noise_cfg = self.args.get("noise")
+        if noise_cfg is None and "noise" in kwargs:
+            noise_cfg = kwargs["noise"]
+        self.noise_type = (
+            noise_cfg.get("type") if isinstance(noise_cfg, dict) else None
+        )
+        self.noise_args = (
+            noise_cfg.get("args", {}) if isinstance(noise_cfg, dict) else {}
+        )
+
         self.encoder = None
         self.enc_ckpt = enc_ckpt
         elements = elems
@@ -295,3 +512,43 @@ class ModifiedQuantileRegression(QuantileRegression):
         # losses = losses + loss_deviation * 100.0
 
         return losses, meta
+
+    def sample(
+        self,
+        model_output: torch.Tensor,
+        noise_type: Optional[str] = None,
+        noise_args: Optional[Dict[str, Any]] = None,
+    ) -> torch.Tensor:
+        """
+        Sample predictions from the predicted quantiles.
+
+        Parameters
+        ----------
+        model_output : torch.Tensor
+            Quantile output tensor of shape
+            ``(batch_size, n_timesteps, n_components, n_quantiles)``.
+        noise_type : str, optional
+            Optional override for the configured noise sampling strategy.
+        noise_args : dict, optional
+            Optional override for the configured noise arguments.
+
+        Returns
+        -------
+        torch.Tensor
+            Sampled tensor of shape ``(batch_size, n_timesteps, n_components)``.
+        """
+        effective_noise_type = noise_type if noise_type is not None else self.noise_type
+        effective_noise_args = noise_args if noise_args is not None else self.noise_args
+
+        if effective_noise_type is None:
+            return super().sample(model_output)
+
+        if effective_noise_type not in _REGISTRY:
+            raise ValueError(
+                f"Unknown noise_type '{effective_noise_type}' for ModifiedQuantile. "
+                f"Available: {list(_REGISTRY.keys())}"
+            )
+        return _REGISTRY[effective_noise_type](
+            self.quantiles, model_output, effective_noise_args
+        )
+

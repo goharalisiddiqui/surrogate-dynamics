@@ -24,9 +24,10 @@ from surrogate_dynamics.finetuning.lora import (
     apply_lora_to_module,
 )
 from surrogate_dynamics.likelihoods.resolver import likelihood_resolver
+from surrogate_dynamics.propagators.base import AutoregressivePropagatorBase
 
 
-class DartsForecastingModel(CENetBase):
+class DartsForecastingModel(AutoregressivePropagatorBase):
     """
     Propagator wrapper for Darts :class:`~darts.models.forecasting.torch_forecasting_model.TorchForecastingModel`
     architectures (such as ``TFTModel``, ``NBEATSModel``, ``TCNModel``, ``TiDEModel``, etc.).
@@ -71,7 +72,7 @@ class DartsForecastingModel(CENetBase):
         "darts_model_name",
     ]
 
-    _OPTIONAL_ARGS = CENetBase._OPTIONAL_ARGS.copy()
+    _OPTIONAL_ARGS = AutoregressivePropagatorBase._OPTIONAL_ARGS.copy()
     _OPTIONAL_ARGS.update({
         "darts_model_args": {},
         "target_dim": None,
@@ -79,11 +80,7 @@ class DartsForecastingModel(CENetBase):
         "past_feat_dynamic_real_dim": 0,
         "static_covariates_dim": 0,
         "long_sequence_length": None,
-        "likelihood": None,
-        "likelihood_args": None,
         "loss_fn": nn.MSELoss(),
-        "inference_settings": None,
-        "prediction_type": "autoregressive",
         "lora": False,
         "lora_args": None,
         "freeze_backbone": False,
@@ -711,6 +708,32 @@ class DartsForecastingModel(CENetBase):
         """
         return int(self.long_sequence_length or self.sequence_length)
 
+    def get_context_length(self) -> int:
+        """Return the model input chunk length."""
+        return int(self.input_chunk_length)
+
+    def get_prediction_length(self) -> int:
+        """Return the model output chunk length."""
+        return int(self.output_chunk_length)
+
+    def _rollout_step(self, context: torch.Tensor, **kwargs) -> torch.Tensor:
+        """Execute one step of the Darts model on the context window."""
+        return self._call_propagator(
+            past_target=context,
+            past_cov=kwargs.get("past_cov"),
+            hist_fut_cov=kwargs.get("hist_fut_cov"),
+            fut_cov=kwargs.get("fut_cov"),
+            static_cov=kwargs.get("static_cov"),
+        )
+
+    def _default_point_prediction(self, raw: torch.Tensor) -> torch.Tensor:
+        """Extract the central point prediction from raw propagator output."""
+        if raw.ndim == 4:
+            if raw.shape[-1] == 1:
+                return raw.squeeze(-1)
+            return raw[..., raw.shape[-1] // 2]
+        return raw
+
     def prop_sample(self, prop_out: torch.Tensor) -> torch.Tensor:
         """
         Convert raw propagator output ``prop_out`` of shape ``(B, T_out, D, n_params)``
@@ -726,23 +749,7 @@ class DartsForecastingModel(CENetBase):
         torch.Tensor
             Sampled or point prediction tensor of shape ``(B, T_out, D)``.
         """
-        extra_args = {}
-        if not self.training:
-            noise_type = self.inference_settings.get("noise_type", None)
-            if noise_type is not None:
-                extra_args["noise_type"] = noise_type
-                extra_args["noise_args"] = self.inference_settings.get("noise_args", {})
-
-        if self.likelihood is not None:
-            try:
-                return self.likelihood.sample(prop_out, **extra_args)
-            except TypeError:
-                return self.likelihood.sample(prop_out)
-        if prop_out.ndim == 4:
-            if prop_out.shape[-1] == 1:
-                return prop_out.squeeze(-1)
-            return prop_out[..., prop_out.shape[-1] // 2]
-        return prop_out
+        return self._sample_next(prop_out)
 
     def _call_propagator(
         self,

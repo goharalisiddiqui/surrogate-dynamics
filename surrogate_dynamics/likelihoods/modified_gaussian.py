@@ -184,9 +184,51 @@ class ModifiedGaussianLikelihood(GaussianLikelihood):
     Gaussian likelihood extending :class:`darts.utils.likelihood_models.GaussianLikelihood`
     with configurable inference-time noise sampling strategies (``fixed_variance``,
     ``scaled_variance``, ``variance_by_dimension_mean``, ``variance_by_dimension_sample``).
+
+    Parameters
+    ----------
+    prior_mu : float or torch.Tensor, optional
+        Prior mean for the Gaussian distribution.
+    prior_sigma : float or torch.Tensor, optional
+        Prior standard deviation for the Gaussian distribution.
+    prior_strength : float, default 1.0
+        Strength of the prior distribution.
+    beta_nll : float, default 0.0
+        Beta parameter for NLL loss.
+    args : dict, optional
+        Configuration dictionary containing an optional ``"noise"`` dictionary
+        ``{'type': '<name>', 'args': {...}}``.
+    **kwargs
+        Additional arguments forwarded to :class:`GaussianLikelihood`.
     """
 
     _IDENTIFIER = "ModifiedGaussian"
+
+    def __init__(
+        self,
+        prior_mu=None,
+        prior_sigma=None,
+        prior_strength: float = 1.0,
+        beta_nll: float = 0.0,
+        args: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ):
+        super().__init__(
+            prior_mu=prior_mu,
+            prior_sigma=prior_sigma,
+            prior_strength=prior_strength,
+            beta_nll=beta_nll,
+        )
+        self.args = dict(args or {})
+        noise_cfg = self.args.get("noise")
+        if noise_cfg is None and "noise" in kwargs:
+            noise_cfg = kwargs["noise"]
+        self.noise_type = (
+            noise_cfg.get("type") if isinstance(noise_cfg, dict) else None
+        )
+        self.noise_args = (
+            noise_cfg.get("args", {}) if isinstance(noise_cfg, dict) else {}
+        )
 
     def sample(
         self,
@@ -203,20 +245,25 @@ class ModifiedGaussianLikelihood(GaussianLikelihood):
             Raw model output tensor of shape ``(batch_size, n_timesteps, n_components, 2)``.
         noise_type : str, optional
             Optional inference noise strategy name in ``_REGISTRY``. If ``None``,
-            samples from ``Normal(mu, sigma)``.
+            defaults to ``self.noise_type`` configured via ``args['noise']['type']``.
+            If both are ``None``, samples from ``Normal(mu, sigma)``.
         noise_args : dict, optional
-            Arguments forwarded to the selected noise sampling function.
+            Arguments forwarded to the selected noise sampling function. Defaults to
+            ``self.noise_args`` configured via ``args['noise']['args']``.
 
         Returns
         -------
         torch.Tensor
             Sampled prediction tensor of shape ``(batch_size, n_timesteps, n_components)``.
         """
+        effective_noise_type = noise_type if noise_type is not None else self.noise_type
+        effective_noise_args = noise_args if noise_args is not None else self.noise_args
+
         mu, sigma = self._params_from_output(model_output)
-        if noise_type is None:
+        if effective_noise_type is None:
             return torch.normal(mu, sigma)
-        if noise_type not in _REGISTRY:
+        if effective_noise_type not in _REGISTRY:
             raise ValueError(
-                f"Unknown noise_type '{noise_type}'. Available: {list(_REGISTRY.keys())}"
+                f"Unknown noise_type '{effective_noise_type}'. Available: {list(_REGISTRY.keys())}"
             )
-        return _REGISTRY[noise_type](mu, sigma, noise_args)
+        return _REGISTRY[effective_noise_type](mu, sigma, effective_noise_args)

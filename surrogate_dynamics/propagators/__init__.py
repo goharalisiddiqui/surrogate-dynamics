@@ -15,8 +15,11 @@ _BUILTINS = {
 for _name, (_source, _attr) in _BUILTINS.items():
     register("models", _name, _source, _attr)          # uses the "source:attr" form
 
-__getattr__, __dir__ = lazy_exports(
-    __name__, {t: f"{m}:{t}" for m, t in _BUILTINS.values()}
+_EXPORTS = {t: f"{m}:{t}" for m, t in _BUILTINS.values()}
+_EXPORTS["AutoregressivePropagatorBase"] = (
+    "surrogate_dynamics.propagators.base:AutoregressivePropagatorBase"
 )
 
-__all__ = [t for m, t in _BUILTINS.values()]
+__getattr__, __dir__ = lazy_exports(__name__, _EXPORTS)
+
+__all__ = [t for m, t in _BUILTINS.values()] + ["AutoregressivePropagatorBase"]
