@@ -15,6 +15,7 @@ network_type: null
 network_args: {}
 
 predict_steps: 1000
+include_warmup: False
 
 likelihood: null
 likelihood_args: null

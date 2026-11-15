@@ -6,6 +6,8 @@ from collective_encoder.common.registry import register, lazy_exports
 _BUILTINS = {
     "DARTS":    ("surrogate_dynamics.propagators.darts",   "DartsForecastingModel"),
     "MOIRAI2":  ("surrogate_dynamics.propagators.moirai2.moirai2", "Moirai2"),
+    "TTM":      ("surrogate_dynamics.propagators.ttm.ttm", "TinyTimeMixer"),
+    "TINYTIMEMIXER": ("surrogate_dynamics.propagators.ttm.ttm", "TinyTimeMixer"),
     "TFT":    ("surrogate_dynamics.propagators.tft",   "PropagatorTFT"),
     "TFT_V2": ("surrogate_dynamics.propagators.tft_v2", "PropagatorTFT"),
     "TFT_LATENT": ("surrogate_dynamics.propagators.tft_latent", "PropagatorTFTLatent"),

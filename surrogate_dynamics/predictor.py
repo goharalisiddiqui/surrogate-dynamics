@@ -322,12 +322,15 @@ def predict() -> None:
     # Load model and configure autoregressive mode
     model = load_model_for_prediction(config, metargs, dm)
     model.datamodule = dm
+    if hasattr(model, "validate_datamodule_lengths"):
+        model.validate_datamodule_lengths(datamodule=dm, stage="predict")
 
     # Determine prediction steps
     predict_steps = config.get("predict_steps")
     if predict_steps is None:
         predict_steps = config.get("inference_args", {}).get("predict_steps", 1000)
     predict_steps = int(predict_steps)
+    include_warmup = bool(config.get("include_warmup", False))
 
     context_length = (
         model.get_context_length()
@@ -370,6 +373,7 @@ def predict() -> None:
             warmup=warmup,
             n_steps=predict_steps,
             on_chunk=on_chunk_callback,
+            include_warmup=include_warmup,
         )
     else:
         raise TypeError(

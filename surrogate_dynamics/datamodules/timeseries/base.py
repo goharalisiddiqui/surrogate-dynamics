@@ -1,5 +1,6 @@
+from abc import ABC, abstractmethod
 import random
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -8,7 +9,234 @@ from collective_encoder.datamodules.base import BaseDataModule
 from collective_encoder.datasets.resolver import get_dataset_cls_dl
 
 
-class TimeseriesDataModule(BaseDataModule):
+class BaseTimeseriesDataModule(BaseDataModule, ABC):
+    """
+    Abstract base class for all time-series DataModules in ``surrogate_dynamics``.
+
+    Defines the interface for querying sequence, context, and prediction horizon
+    lengths (`get_context_length`, `get_prediction_length`, `get_sequence_length`)
+    and provides shared chunk/sequence length resolution logic.
+    """
+
+    _OPTIONAL_ARGS = BaseDataModule._OPTIONAL_ARGS.copy()
+    _OPTIONAL_ARGS.update(
+        {
+            "sequence_length": None,
+            "input_chunk_length": None,
+            "output_chunk_length": None,
+            "context_length": None,
+            "prediction_length": None,
+            "n_seq_per_sample": 1,
+        }
+    )
+
+    @abstractmethod
+    def get_context_length(self) -> Optional[int]:
+        """
+        Return the input context window length configured for this DataModule.
+
+        Returns
+        -------
+        int or None
+            Context window length, or ``None`` if not configured.
+        """
+        pass
+
+    @abstractmethod
+    def get_prediction_length(self) -> Optional[int]:
+        """
+        Return the forecast prediction horizon length configured for this DataModule.
+
+        Returns
+        -------
+        int or None
+            Prediction horizon length, or ``None`` if not configured.
+        """
+        pass
+
+    def get_sequence_length(self) -> Optional[int]:
+        """
+        Return the total sequence length per sample.
+
+        Returns
+        -------
+        int or None
+            Total sequence length.
+        """
+        seq_len = getattr(self, "sequence_length", None)
+        if seq_len is not None:
+            return int(seq_len)
+        ctx = self.get_context_length()
+        pred = self.get_prediction_length()
+        if ctx is not None and pred is not None:
+            n_seq = int(getattr(self, "n_seq_per_sample", 1) or 1)
+            return int(ctx) + int(pred) * n_seq
+        return None
+
+    def _resolve_context_length(self) -> Optional[int]:
+        """
+        Resolve the context window length from DataModule attributes, ``dataset_args``,
+        or the active dataset instance.
+
+        Returns
+        -------
+        int or None
+            Resolved context window length.
+        """
+        for attr in ("context_length", "input_chunk_length"):
+            val = getattr(self, attr, None)
+            if val is not None:
+                return int(val)
+
+        ds_args = getattr(self, "dataset_args", None) or {}
+        for key in ("context_length", "input_chunk_length"):
+            if ds_args.get(key) is not None:
+                return int(ds_args[key])
+
+        try:
+            ds = self.get_any_dataset()
+        except Exception:
+            ds = None
+        if ds is not None:
+            for attr in ("context_length", "input_chunk_length"):
+                val = getattr(ds, attr, None)
+                if val is not None:
+                    return int(val)
+        return None
+
+    def _resolve_prediction_length(self) -> Optional[int]:
+        """
+        Resolve the prediction horizon length from DataModule attributes, ``dataset_args``,
+        or the active dataset instance.
+
+        Returns
+        -------
+        int or None
+            Resolved prediction horizon length.
+        """
+        for attr in ("prediction_length", "output_chunk_length"):
+            val = getattr(self, attr, None)
+            if val is not None:
+                return int(val)
+
+        ds_args = getattr(self, "dataset_args", None) or {}
+        for key in ("prediction_length", "output_chunk_length"):
+            if ds_args.get(key) is not None:
+                return int(ds_args[key])
+
+        try:
+            ds = self.get_any_dataset()
+        except Exception:
+            ds = None
+        if ds is not None:
+            for attr in ("prediction_length", "output_chunk_length"):
+                val = getattr(ds, attr, None)
+                if val is not None:
+                    return int(val)
+        return None
+
+    def _resolve_sequence_length(
+        self, inject_into_datareader: bool = True
+    ) -> None:
+        """
+        Determine ``self.sequence_length`` from either ``sequence_length`` or
+        ``input_chunk_length + output_chunk_length * n_seq_per_sample`` (or
+        ``context_length`` / ``prediction_length`` aliases in DataModule or
+        ``dataset_args``), and propagate chunk/sequence lengths into
+        ``self.datareader_args`` and ``self.dataset_args``.
+
+        Parameters
+        ----------
+        inject_into_datareader : bool, default True
+            Whether to set ``self.datareader_args["sequence_length"] = self.sequence_length``.
+        """
+        if getattr(self, "datareader_args", None) is None:
+            self.datareader_args = {}
+        else:
+            self.datareader_args = self.datareader_args.copy()
+
+        if getattr(self, "dataset_args", None) is None:
+            self.dataset_args = {}
+        else:
+            self.dataset_args = self.dataset_args.copy()
+
+        if getattr(self, "input_chunk_length", None) is None:
+            if getattr(self, "context_length", None) is not None:
+                self.input_chunk_length = self.context_length
+            elif self.dataset_args.get("context_length") is not None:
+                self.input_chunk_length = self.dataset_args["context_length"]
+            elif self.dataset_args.get("input_chunk_length") is not None:
+                self.input_chunk_length = self.dataset_args["input_chunk_length"]
+
+        if getattr(self, "output_chunk_length", None) is None:
+            if getattr(self, "prediction_length", None) is not None:
+                self.output_chunk_length = self.prediction_length
+            elif self.dataset_args.get("prediction_length") is not None:
+                self.output_chunk_length = self.dataset_args["prediction_length"]
+            elif self.dataset_args.get("output_chunk_length") is not None:
+                self.output_chunk_length = self.dataset_args["output_chunk_length"]
+
+        if getattr(self, "input_chunk_length", None) is not None:
+            self.context_length = self.input_chunk_length
+        if getattr(self, "output_chunk_length", None) is not None:
+            self.prediction_length = self.output_chunk_length
+
+        n_seq = int(getattr(self, "n_seq_per_sample", 1) or 1)
+        has_chunks = (
+            getattr(self, "input_chunk_length", None) is not None
+            and getattr(self, "output_chunk_length", None) is not None
+        )
+        if has_chunks:
+            self.chunk_length = (
+                int(self.input_chunk_length) + int(self.output_chunk_length)
+            )
+            computed_seq_len = (
+                int(self.input_chunk_length)
+                + int(self.output_chunk_length) * n_seq
+            )
+            if (
+                getattr(self, "sequence_length", None) is not None
+                and int(self.sequence_length) != computed_seq_len
+            ):
+                self.raise_error(
+                    f"Conflicting sequence_length ({self.sequence_length}) and chunk settings "
+                    f"(input_chunk_length={self.input_chunk_length}, "
+                    f"output_chunk_length={self.output_chunk_length}, "
+                    f"n_seq_per_sample={n_seq} -> {computed_seq_len})."
+                )
+            self.sequence_length = computed_seq_len
+        elif getattr(self, "sequence_length", None) is None:
+            if "sequence_length" in self.datareader_args:
+                self.sequence_length = self.datareader_args["sequence_length"]
+            else:
+                self.raise_error(
+                    "Either 'sequence_length' or both 'input_chunk_length' ('context_length') and "
+                    "'output_chunk_length' ('prediction_length') must be provided."
+                )
+
+        if inject_into_datareader:
+            self.datareader_args["sequence_length"] = self.sequence_length
+
+        if getattr(self, "dataset_type", None) in (
+            "DARTS_TIMESERIES",
+            "ATOMISTIC_DARTS",
+        ):
+            self.dataset_args.setdefault("sequence_length", self.sequence_length)
+            if getattr(self, "input_chunk_length", None) is not None:
+                if (
+                    "context_length" not in self.dataset_args
+                    and "input_chunk_length" not in self.dataset_args
+                ):
+                    self.dataset_args["context_length"] = self.input_chunk_length
+            if getattr(self, "output_chunk_length", None) is not None:
+                if (
+                    "prediction_length" not in self.dataset_args
+                    and "output_chunk_length" not in self.dataset_args
+                ):
+                    self.dataset_args["prediction_length"] = self.output_chunk_length
+
+
+class TimeseriesDataModule(BaseTimeseriesDataModule):
     """
     Base PyTorch Lightning DataModule for 3-D time-series data of shape
     ``(n_datapoints, sequence_length, n_features)``.
@@ -24,22 +252,16 @@ class TimeseriesDataModule(BaseDataModule):
     _COMPATIBLE_DATASETS = ["TIMESERIES", "DARTS_TIMESERIES"]
     _COMPATIBLE_LABELERS = ["DUMMY", "FROM_EXTERNAL", "CONCAT"]
 
-    _REQUIRED_ARGS = BaseDataModule._REQUIRED_ARGS + [
+    _REQUIRED_ARGS = BaseTimeseriesDataModule._REQUIRED_ARGS + [
         "datareader_type",
     ]
-    _OPTIONAL_ARGS = BaseDataModule._OPTIONAL_ARGS.copy()
+    _OPTIONAL_ARGS = BaseTimeseriesDataModule._OPTIONAL_ARGS.copy()
     _OPTIONAL_ARGS.update({
         "dataset_type": "TIMESERIES",
         "datareader_args": None,
         "dataset_args": None,
         "labeler_type": None,
         "labeler_args": None,
-        "sequence_length": None,
-        "input_chunk_length": None,
-        "output_chunk_length": None,
-        "context_length": None,
-        "prediction_length": None,
-        "n_seq_per_sample": 1,
         "test_full_dataset": False,
         "max_datapoints": None,
         "non_readability_tolerance": 0.02,
@@ -67,7 +289,7 @@ class TimeseriesDataModule(BaseDataModule):
         else:
             self.labeler_args = self.labeler_args.copy()
 
-        self._resolve_sequence_length()
+        self._resolve_sequence_length(inject_into_datareader=True)
         self._initialize_datareader()
 
         if self.max_datapoints is None:
@@ -96,60 +318,27 @@ class TimeseriesDataModule(BaseDataModule):
         self._create_datasets()
         self._analyze_data()
 
-    def _resolve_sequence_length(self) -> None:
+    def get_context_length(self) -> Optional[int]:
         """
-        Determine ``self.sequence_length`` from either ``sequence_length`` or
-        ``input_chunk_length + output_chunk_length * n_seq_per_sample`` (or
-        ``context_length`` / ``prediction_length`` aliases), and inject chunk
-        and sequence lengths into ``self.datareader_args`` and ``self.dataset_args``.
+        Return the input context window length for this DataModule.
+
+        Returns
+        -------
+        int or None
+            Context window length, or ``None`` if not configured.
         """
-        if self.input_chunk_length is None and self.context_length is not None:
-            self.input_chunk_length = self.context_length
-        if self.output_chunk_length is None and self.prediction_length is not None:
-            self.output_chunk_length = self.prediction_length
+        return self._resolve_context_length()
 
-        has_chunks = (
-            self.input_chunk_length is not None
-            and self.output_chunk_length is not None
-        )
-        if has_chunks:
-            self.chunk_length = self.input_chunk_length + self.output_chunk_length
-            computed_seq_len = (
-                self.input_chunk_length
-                + self.output_chunk_length * self.n_seq_per_sample
-            )
-            if (
-                self.sequence_length is not None
-                and self.sequence_length != computed_seq_len
-            ):
-                self.raise_error(
-                    f"Conflicting sequence_length ({self.sequence_length}) and chunk settings "
-                    f"(input_chunk_length={self.input_chunk_length}, "
-                    f"output_chunk_length={self.output_chunk_length}, "
-                    f"n_seq_per_sample={self.n_seq_per_sample} -> {computed_seq_len})."
-                )
-            self.sequence_length = computed_seq_len
-        elif self.sequence_length is None:
-            if "sequence_length" in self.datareader_args:
-                self.sequence_length = self.datareader_args["sequence_length"]
-            else:
-                self.raise_error(
-                    "Either 'sequence_length' or both 'input_chunk_length' and "
-                    "'output_chunk_length' must be provided."
-                )
+    def get_prediction_length(self) -> Optional[int]:
+        """
+        Return the forecast prediction horizon length for this DataModule.
 
-        self.datareader_args["sequence_length"] = self.sequence_length
-
-        if self.dataset_type == "DARTS_TIMESERIES":
-            self.dataset_args.setdefault("sequence_length", self.sequence_length)
-            if self.input_chunk_length is not None:
-                self.dataset_args.setdefault(
-                    "input_chunk_length", self.input_chunk_length
-                )
-            if self.output_chunk_length is not None:
-                self.dataset_args.setdefault(
-                    "output_chunk_length", self.output_chunk_length
-                )
+        Returns
+        -------
+        int or None
+            Prediction horizon length, or ``None`` if not configured.
+        """
+        return self._resolve_prediction_length()
 
     def _initialize_datareader(self) -> None:
         """

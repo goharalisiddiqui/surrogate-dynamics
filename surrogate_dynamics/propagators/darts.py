@@ -1177,31 +1177,6 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
     # Test Plotter Hooks
     # ------------------------------------------------------------------
 
-    def _resolve_datamodule(self, datamodule: Any = None) -> Any:
-        """
-        Resolve the active :class:`~collective_encoder.datamodules.base.BaseDataModule`.
-
-        Parameters
-        ----------
-        datamodule : Any, optional
-            Explicit datamodule instance if passed directly.
-
-        Returns
-        -------
-        Any or None
-            Resolved datamodule or ``None``.
-        """
-        if datamodule is not None:
-            return datamodule
-        if (
-            getattr(self, "_trainer", None) is not None
-            and getattr(self.trainer, "datamodule", None) is not None
-        ):
-            return self.trainer.datamodule
-        if getattr(self, "datamodule", None) is not None:
-            return self.datamodule
-        return None
-
     def on_validation_epoch_start(self) -> None:
         """
         Mark validation stage active and reset autoregressive rollout context.

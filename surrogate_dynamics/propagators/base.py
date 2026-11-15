@@ -4,6 +4,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import torch
 
 from collective_encoder.models.neural_nets.base import CENetBase
+from surrogate_dynamics.datamodules.timeseries.base import BaseTimeseriesDataModule
 from surrogate_dynamics.likelihoods.resolver import likelihood_resolver
 
 
@@ -169,12 +170,134 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
         """
         return str(self.prediction_type).strip().lower() in self._AUTOREGRESSIVE_TYPES
 
+    def _resolve_datamodule(self, datamodule: Any = None) -> Any:
+        """
+        Resolve the active :class:`~collective_encoder.datamodules.base.BaseDataModule`.
+
+        Parameters
+        ----------
+        datamodule : Any, optional
+            Explicit datamodule instance if passed directly.
+
+        Returns
+        -------
+        Any or None
+            Resolved datamodule from ``datamodule``, ``self.trainer.datamodule``,
+            or ``self.datamodule``, or ``None`` if unavailable.
+        """
+        if datamodule is not None:
+            return datamodule
+        if (
+            getattr(self, "_trainer", None) is not None
+            and getattr(self.trainer, "datamodule", None) is not None
+        ):
+            return self.trainer.datamodule
+        if getattr(self, "datamodule", None) is not None:
+            return self.datamodule
+        return None
+
+    def validate_datamodule_lengths(
+        self, datamodule: Any = None, stage: str = "train"
+    ) -> None:
+        """
+        Validate that the DataModule is a :class:`BaseTimeseriesDataModule` and
+        that its ``context_length`` and ``prediction_length`` are compatible with
+        the model for the given ``stage``.
+
+        - For ``stage in ("train", "fit", "test")`` or teacher-forced prediction
+          (``not self._is_autoregressive()``), both ``context_length`` and
+          ``prediction_length`` must match between the DataModule and the model.
+        - For autoregressive prediction (``stage == "predict"`` and
+          ``self._is_autoregressive()``), ``prediction_length`` is not checked,
+          and ``dm.get_context_length()`` must be at least ``self.get_context_length()``.
+
+        Parameters
+        ----------
+        datamodule : Any, optional
+            Explicit DataModule instance to validate. If ``None``, resolves via
+            :meth:`_resolve_datamodule`.
+        stage : str, default "train"
+            Execution stage (``"train"``, ``"test"``, or ``"predict"``).
+
+        Raises
+        ------
+        TypeError
+            If the resolved DataModule is not an instance of
+            :class:`~surrogate_dynamics.datamodules.timeseries.base.BaseTimeseriesDataModule`.
+        ValueError
+            If the DataModule and model context or prediction lengths are incompatible.
+        """
+        dm = self._resolve_datamodule(datamodule)
+        if dm is None:
+            return
+        if not isinstance(dm, BaseTimeseriesDataModule):
+            self.raise_error(
+                f"Expected DataModule to be an instance of BaseTimeseriesDataModule, "
+                f"got {type(dm).__name__}.",
+                error_type=TypeError,
+            )
+
+        dm_context_len = dm.get_context_length()
+        dm_pred_len = dm.get_prediction_length()
+        model_context_len = int(self.get_context_length())
+        model_pred_len = int(self.get_prediction_length())
+
+        is_autoregressive_predict = (
+            stage == "predict" and self._is_autoregressive()
+        )
+
+        if is_autoregressive_predict:
+            if dm_context_len is None or int(dm_context_len) < model_context_len:
+                self.raise_error(
+                    f"DataModule context_length ({dm_context_len}) must be at least as "
+                    f"long as model context_length ({model_context_len}) for "
+                    f"autoregressive prediction warmup."
+                )
+        else:
+            if dm_context_len is None or int(dm_context_len) != model_context_len:
+                self.raise_error(
+                    f"DataModule context_length ({dm_context_len}) does not match "
+                    f"model context_length ({model_context_len}) during '{stage}'."
+                )
+            if dm_pred_len is None or int(dm_pred_len) != model_pred_len:
+                self.raise_error(
+                    f"DataModule prediction_length ({dm_pred_len}) does not match "
+                    f"model prediction_length ({model_pred_len}) during '{stage}'."
+                )
+
+    def on_fit_start(self) -> None:
+        """
+        Validate DataModule context and prediction lengths at the start of fitting.
+        """
+        self.validate_datamodule_lengths(stage="train")
+        super().on_fit_start()
+
+    def on_test_start(self) -> None:
+        """
+        Validate DataModule context and prediction lengths at the start of testing.
+        """
+        self.validate_datamodule_lengths(stage="test")
+        super().on_test_start()
+
+    def test(self, datamodule: Any) -> None:
+        """
+        Validate DataModule lengths and evaluate model on the DataModule test set.
+
+        Parameters
+        ----------
+        datamodule : BaseTimeseriesDataModule
+            DataModule to evaluate on.
+        """
+        self.validate_datamodule_lengths(datamodule=datamodule, stage="test")
+        super().test(datamodule)
+
     @torch.inference_mode()
     def rollout(
         self,
         warmup: torch.Tensor,
         n_steps: int,
         on_chunk: Optional[Callable[[torch.Tensor], None]] = None,
+        include_warmup: bool = False,
         **step_kwargs,
     ) -> torch.Tensor:
         """
@@ -190,6 +313,9 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
         on_chunk : callable, optional
             Callback invoked with each generated chunk tensor ``(1, chunk_len, target_dim)``
             in data space.
+        include_warmup : bool, default False
+            Whether to prepend the ``context_length`` warmup steps to the returned
+            trajectory and pass them to ``on_chunk``.
         **step_kwargs
             Additional keyword arguments passed to :meth:`_rollout_step`.
 
@@ -197,7 +323,8 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
         -------
         torch.Tensor
             Complete generated trajectory tensor in data space of shape
-            ``(n_steps, target_dim)``.
+            ``(n_steps, target_dim)`` when ``include_warmup=False``, or
+            ``(context_length + n_steps, target_dim)`` when ``include_warmup=True``.
 
         Raises
         ------
@@ -228,6 +355,12 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
         cur_context = self.normalize(warmup)
 
         collected_steps: List[torch.Tensor] = []
+        if include_warmup:
+            warmup_cpu = warmup.detach().cpu()
+            collected_steps.append(warmup_cpu)
+            if on_chunk is not None:
+                on_chunk(warmup)
+
         total_generated = 0
 
         while total_generated < n_steps:
