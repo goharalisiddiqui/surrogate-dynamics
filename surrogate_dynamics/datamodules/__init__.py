@@ -9,6 +9,9 @@ _BUILTINS = {
     "UNIVARIATE_TIMESERIES":   ("surrogate_dynamics.datamodules.timeseries.univariate",    "UnivariateTimeseriesDataModule"),
     "MULTIVARIATE_TIMESERIES": ("surrogate_dynamics.datamodules.timeseries.multivariate",  "MultivariateTimeseriesDataModule"),
     "ATOMISTIC_TRAJECTORY":    ("surrogate_dynamics.datamodules.atomistic_trajectory",     "AtomisticTrajectoryDataModule"),
+    "HETEROGENEOUS_ATOMISTIC_TRAJECTORY": ("surrogate_dynamics.datamodules.heterogeneous_atomistic_trajectory", "HeterogeneousAtomisticTrajectoryDataModule"),
+    "HETROGENOUS_ATOMISTIC_TRAJECTORY": ("surrogate_dynamics.datamodules.heterogeneous_atomistic_trajectory", "HeterogeneousAtomisticTrajectoryDataModule"),
+    "HETRO_ATOMISTIC_TRAJECTORY": ("surrogate_dynamics.datamodules.heterogeneous_atomistic_trajectory", "HeterogeneousAtomisticTrajectoryDataModule"),
 }
 
 for _name, (_source, _attr) in _BUILTINS.items():

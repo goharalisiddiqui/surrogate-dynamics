@@ -167,21 +167,58 @@ class AtomisticDarts(DartsTimeseriesDataset):
             datapoints, grouped_labels = self._reshape_sequences(
                 embedded_frames, labels
             )
+            seq_len = self._get_effective_sequence_length()
+            species_ids: List[Optional[int]] = []
+            if len(structures) >= seq_len:
+                for i in range(len(datapoints)):
+                    chunk_structs = structures[i * seq_len : (i + 1) * seq_len]
+                    chunk_sids = {
+                        s.info.get("species_id")
+                        for s in chunk_structs
+                        if "species_id" in s.info
+                    }
+                    if len(chunk_sids) > 1:
+                        self.raise_error(
+                            f"Sequence chunk {i} spans multiple species IDs: {chunk_sids}. "
+                            "Each sequence chunk must originate from a single species."
+                        )
+                    species_ids.append(next(iter(chunk_sids)) if chunk_sids else None)
         elif datapoints is not None:
             self.feature_dataset_instance = None
             self.embedding_model = self._load_embedding_layer(self.embedding_layer)
             grouped_labels = labels
+            species_ids = []
         else:
             self.raise_error(
                 "Either 'structures' or 'datapoints' must be provided to AtomisticDarts."
             )
 
+        parent_args = dict(self.args)
+        if species_ids and any(sid is not None for sid in species_ids):
+            sid_col = np.array(
+                [[float(sid if sid is not None else 0)] for sid in species_ids],
+                dtype=np.float32,
+            )
+            if self.static_covariates is None:
+                self.static_covariates = sid_col
+            else:
+                existing_sc = np.asarray(self.static_covariates, dtype=np.float32)
+                if existing_sc.ndim == 1:
+                    existing_sc = np.repeat(existing_sc[np.newaxis, :], len(sid_col), axis=0)
+                self.static_covariates = np.concatenate([existing_sc, sid_col], axis=-1)
+            parent_args["static_covariates"] = self.static_covariates
+
         super().__init__(
             datapoints=datapoints,
             labels=grouped_labels,
-            args=self.args,
+            args=parent_args,
             **kwargs,
         )
+
+        if species_ids:
+            for idx, sid in enumerate(species_ids):
+                if sid is not None and idx < len(self.samples):
+                    self.samples[idx]["species_id"] = torch.tensor(int(sid), dtype=torch.long)
 
     # ------------------------------------------------------------------
     # Internal Helpers: Feature Dataset & Embedding Layer
@@ -448,7 +485,7 @@ class AtomisticDarts(DartsTimeseriesDataset):
             ]
         elif len(labels) == total_frames and seq_len > 1:
             grouped_labels = [
-                np.asarray(labels[i * seq_len : (i + 1) * seq_len], dtype=np.float32)
+                np.asarray(labels[i * seq_len : (i + 1) * seq_len], dtype=np.float32).reshape(seq_len, -1)
                 for i in range(n_sequences)
             ]
         elif len(labels) == n_sequences:
