@@ -257,11 +257,21 @@ class AtomisticDarts(DartsTimeseriesDataset):
             call_kwargs["dataset_args"] = f_args
 
         # Ensure per-frame dummy labels exist if the inner dataset requires len(labels) == len(structures)
-        inner_labels = (
-            labels
-            if (labels is not None and len(labels) == len(structures))
-            else [[0.0] for _ in range(len(structures))]
-        )
+        if isinstance(labels, dict):
+            has_matching_len = len(labels) > 0 and all(
+                len(v) == len(structures) for v in labels.values()
+            )
+            inner_labels = (
+                labels
+                if has_matching_len
+                else [[0.0] for _ in range(len(structures))]
+            )
+        else:
+            inner_labels = (
+                labels
+                if (labels is not None and len(labels) == len(structures))
+                else [[0.0] for _ in range(len(structures))]
+            )
 
         self.log_info(
             f"Instantiating inner feature dataset '{feature_dataset_cls.__name__}' "
@@ -478,6 +488,24 @@ class AtomisticDarts(DartsTimeseriesDataset):
         n_sequences = total_frames // seq_len
         embedding_dim = embedded_frames.shape[-1]
         embedded_3d = embedded_frames.reshape(n_sequences, seq_len, embedding_dim)
+
+        if isinstance(labels, dict):
+            if len(labels) == 0:
+                labels = []
+            else:
+                cols = []
+                for v in labels.values():
+                    arr = (
+                        v.detach().cpu().numpy()
+                        if isinstance(v, torch.Tensor)
+                        else np.asarray(v)
+                    )
+                    if arr.ndim == 1:
+                        arr = arr.reshape(-1, 1)
+                    elif arr.ndim > 2:
+                        arr = arr.reshape(arr.shape[0], -1)
+                    cols.append(arr.astype(np.float32))
+                labels = np.concatenate(cols, axis=1) if len(cols) > 1 else cols[0]
 
         if labels is None or len(labels) == 0:
             grouped_labels: List[np.ndarray] = [

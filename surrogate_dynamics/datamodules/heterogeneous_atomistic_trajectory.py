@@ -1,8 +1,10 @@
 import warnings
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
+import torch
 
+from collective_encoder import TENSOR_PRECISION
 from collective_encoder.datamodules.coordinates_hetro import (
     HeterogeneousCoordinatesDataModule,
 )
@@ -117,9 +119,9 @@ class HeterogeneousAtomisticTrajectoryDataModule(
     def _combine_split(
         self,
         structures_per_dr: List[List[Any]],
-        labels_per_dr: List[List[np.ndarray]],
+        labels_per_dr: List[List[Union[Dict[str, torch.Tensor], List[np.ndarray]]]],
         split_idx: int,
-    ) -> Tuple[List[Any], List[np.ndarray]]:
+    ) -> Tuple[List[Any], Union[Dict[str, torch.Tensor], List[np.ndarray]]]:
         """
         Combine sequence chunks across species while strictly preserving intra-chunk frame contiguity.
 
@@ -127,20 +129,72 @@ class HeterogeneousAtomisticTrajectoryDataModule(
         ----------
         structures_per_dr : list of list of ase.Atoms
             Per-datareader structures for each split.
-        labels_per_dr : list of list of numpy.ndarray
-            Per-datareader aligned labels for each split.
+        labels_per_dr : list of list of dict of str to torch.Tensor
+            Per-datareader aligned label dictionaries for each split.
         split_idx : int
             Split index (0=train, 1=val, 2=test, 3=predict).
 
         Returns
         -------
-        tuple of (list of ase.Atoms, list of numpy.ndarray)
-            Combined multi-species structures and aligned labels with intact sequence chunks.
+        tuple of (list of ase.Atoms, dict of str to torch.Tensor)
+            Combined multi-species structures and aligned label dictionary with intact sequence chunks.
         """
         seq_len = getattr(self, "sequence_length", 1) or 1
         chunked_structures: List[List[Any]] = []
-        chunked_labels: List[List[np.ndarray]] = []
+        is_dict_labels = (
+            len(self.datareaders) > 0
+            and isinstance(labels_per_dr[0][split_idx], dict)
+        )
 
+        if is_dict_labels:
+            all_keys: List[str] = []
+            for i in range(len(self.datareaders)):
+                for k in labels_per_dr[i][split_idx].keys():
+                    if k not in all_keys:
+                        all_keys.append(k)
+
+            chunked_dict_labels: List[Dict[str, torch.Tensor]] = []
+            for i in range(len(self.datareaders)):
+                dr_structs = structures_per_dr[i][split_idx]
+                dr_lbls = labels_per_dr[i][split_idx]
+                if len(dr_structs) == 0:
+                    continue
+
+                n_chunks = len(dr_structs) // seq_len
+                for c in range(n_chunks):
+                    c_start = c * seq_len
+                    c_end = (c + 1) * seq_len
+                    chunked_structures.append(dr_structs[c_start:c_end])
+                    chunked_dict_labels.append(
+                        {k: dr_lbls[k][c_start:c_end] for k in all_keys}
+                    )
+
+            if not self.sequential and len(chunked_structures) > 0:
+                perm = np.random.permutation(len(chunked_structures))
+                chunked_structures = [chunked_structures[p] for p in perm]
+                chunked_dict_labels = [chunked_dict_labels[p] for p in perm]
+
+            flat_structures = [s for chunk in chunked_structures for s in chunk]
+            flat_dict_labels: Dict[str, torch.Tensor] = {}
+            for k in all_keys:
+                if chunked_dict_labels:
+                    flat_dict_labels[k] = torch.cat(
+                        [chunk[k] for chunk in chunked_dict_labels], dim=0
+                    )
+                else:
+                    w = (
+                        labels_per_dr[0][split_idx][k].shape[1]
+                        if (
+                            len(self.datareaders) > 0
+                            and k in labels_per_dr[0][split_idx]
+                            and labels_per_dr[0][split_idx][k].ndim == 2
+                        )
+                        else 1
+                    )
+                    flat_dict_labels[k] = torch.zeros((0, w), dtype=TENSOR_PRECISION)
+            return flat_structures, flat_dict_labels
+
+        chunked_labels: List[List[np.ndarray]] = []
         for i in range(len(self.datareaders)):
             dr_structs = structures_per_dr[i][split_idx]
             dr_lbls = labels_per_dr[i][split_idx]
