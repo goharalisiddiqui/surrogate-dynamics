@@ -26,7 +26,7 @@ class BondGraphEncoderTFT(BondGraphNetEncoderDecoder):
         lr: Learning rate for AdamW optimizer.
         weight_decay: Weight decay for AdamW optimizer.
         normIn: Whether to normalize input features (using datamodule statistics).
-        scheduler: Whether to use a learning rate scheduler (ReduceLROnPlateau).
+        lr_scheduler: Name of the PyTorch learning rate scheduler (e.g. 'ReduceLROnPlateau').
         loss_weights: Optional list of 4 floats to weight the 4 loss components.
         loss_latent_weight: Weight for latent MSE loss (default 1e-3).
         out_labels: List of 4 strings naming the output components (default ['bond_dist', 'angle', 'dihedral_cos', 'dihedral_sin']).
@@ -43,8 +43,8 @@ class BondGraphEncoderTFT(BondGraphNetEncoderDecoder):
         lr: Optional[float] = 1e-4,                                   ### OPTIMIZER ARGS
         weight_decay: Optional[float] = 0.0,
         normIn: Optional[bool] = False,
-        scheduler: Optional[bool] = False,
-        scheduler_args: Optional[Dict] = None,
+        lr_scheduler: Optional[str] = None,
+        lr_scheduler_args: Optional[Dict] = None,
         loss_fn: Optional[nn.Module] = None,
         loss_encdec_weights: Optional[List[float]] = None,
         loss_prop_weight: Optional[float] = 1.0,
@@ -62,8 +62,8 @@ class BondGraphEncoderTFT(BondGraphNetEncoderDecoder):
             lr=lr,
             weight_decay=weight_decay,
             normIn=normIn,
-            scheduler=scheduler,
-            scheduler_args=scheduler_args,
+            lr_scheduler=lr_scheduler,
+            lr_scheduler_args=lr_scheduler_args,
             loss_fn=loss_fn,
             loss_weights=loss_encdec_weights,
             out_labels=out_labels,

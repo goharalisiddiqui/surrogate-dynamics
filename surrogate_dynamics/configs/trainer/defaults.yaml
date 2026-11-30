@@ -16,5 +16,5 @@ export_latent: False
 wandb: False
 wandb_project: None
 wandb_entity: None
-scheduler: False
+lr_scheduler: null
 normIn: False

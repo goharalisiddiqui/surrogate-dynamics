@@ -91,8 +91,8 @@ lrate: 0.0005
 weight_decay: 0.0
 nogpu: False
 
-scheduler: True
-scheduler_args:
+lr_scheduler: ReduceLROnPlateau
+lr_scheduler_args:
     factor: 0.5
     patience: 10
     cooldown: 5

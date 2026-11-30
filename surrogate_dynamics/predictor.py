@@ -223,8 +223,8 @@ def load_model_for_prediction(
             "lrate": config.get("lrate", 1e-3),
             "weight_decay": config.get("weight_decay", 0.0),
             "normIn": config.get("normIn", False),
-            "scheduler": config.get("scheduler", False),
-            "scheduler_args": config.get("scheduler_args", {}),
+            "lr_scheduler": config.get("lr_scheduler", None),
+            "lr_scheduler_args": config.get("lr_scheduler_args", {}),
         }
         user_model_args = (
             config.get("network_args") or config.get("model_args") or {}
