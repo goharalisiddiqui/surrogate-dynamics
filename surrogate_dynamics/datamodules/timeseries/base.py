@@ -525,3 +525,4 @@ class TimeseriesDataModule(BaseTimeseriesDataModule):
         self.log_msg(f"Datapoint shape: {self.datapoint_shape}")
 
         self._check_batch_sizes()
+        self.release_reader_memory()
