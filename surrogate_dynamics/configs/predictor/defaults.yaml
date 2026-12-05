@@ -1,0 +1,23 @@
+debug: False
+outfolder: run
+overwrite: False
+nexp: 1
+output_to_file: False
+save_checkpoint: False
+save_serial_model: False
+
+load_model: null
+load_datamodule: null
+
+model_type: null
+model_args: {}
+network_type: null
+network_args: {}
+
+predict_steps: 1000
+include_warmup: False
+
+likelihood: null
+likelihood_args: null
+
+test_plotters: null

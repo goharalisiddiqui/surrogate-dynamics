@@ -1,0 +1,595 @@
+from typing import Any, Dict, List, Optional, Union
+
+import numpy as np
+import torch
+
+from collective_encoder.testplotters.simple import SimplePlotter
+from surrogate_dynamics.utils import get_model_dtype, load_embedding_layer
+
+
+class TimeseriesSimplePlotter(SimplePlotter):
+    """
+    Test plotter for surrogate dynamics models that decodes latent trajectory
+    predictions through an embedding model before running :class:`SimplePlotter`.
+
+    Inherits all selection, angle resolution (``cos_sin_to_angle``), 2D scatter
+    plotting, and correlation matrix functionality from
+    :class:`~collective_encoder.testplotters.simple.SimplePlotter`, while decoding
+    collected forecast predictions ``pred`` via ``embedding_model.get_decoded()``
+    (or ``embedding_model()``) prior to applying ``pred_selection`` /
+    ``decode_selection``.
+
+    Parameters
+    ----------
+    args : dict, optional
+        Configuration dictionary for the test plotter.
+        Required keys:
+        - ``embedding_model`` (torch.nn.Module or str or pathlib.Path): Trained
+          encoder-decoder model or run directory path used to decode latent
+          predictions back into physical coordinates. Automatically injected from
+          the datamodule during testing when not explicitly provided in YAML.
+        Optional keys (in addition to :class:`SimplePlotter`):
+        - ``decode_selection`` (dict, optional): Selection dictionary applied to
+          decoded predictions (alias for ``pred_selection``).
+        - ``datamodule`` (BaseDataModule, optional): Active datamodule instance
+          injected during testing for compatibility validation and topology access.
+    kwargs : dict
+        Additional keyword arguments forwarded to
+        :class:`~collective_encoder.common.module.CEModule`.
+    """
+
+    _IDENTIFIER = "SIMPLE"
+    _COMPATIBLE_DATAMODULES: List[str] = []
+    _COMPATIBLE_EMBEDDINGS: List[str] = []
+    _REQUIRED_ARGS = SimplePlotter._REQUIRED_ARGS + ["embedding_model"]
+    _OPTIONAL_ARGS = SimplePlotter._OPTIONAL_ARGS.copy()
+    _OPTIONAL_ARGS.update({
+        "decode_selection": None,
+        "datamodule": None,
+        "plots_species_cb": None,
+    })
+
+    def __init__(self, args: Optional[Dict[str, Any]] = None, **kwargs) -> None:
+        """
+        Initialize ``TimeseriesSimplePlotter``, resolve ``embedding_model``, and
+        validate datamodule and embedding compatibility.
+
+        Parameters
+        ----------
+        args : dict, optional
+            Configuration dictionary containing ``embedding_model`` and plotting
+            options.
+        **kwargs
+            Runtime keyword arguments forwarded to ``SimplePlotter``.
+        """
+        super().__init__(args=args, **kwargs)
+        if self.embedding_model is None and self.datamodule is not None:
+            ds = (
+                self.datamodule.get_any_dataset()
+                if hasattr(self.datamodule, "get_any_dataset")
+                else None
+            )
+            if ds is not None:
+                self.embedding_model = (
+                    getattr(ds, "embedding_model", None)
+                    or getattr(ds, "embedding_layer", None)
+                )
+        self.embedding_model, _ = load_embedding_layer(self, self.embedding_model)
+        self.check_module_compatibility()
+        if self.decode_selection is not None and self.pred_selection is None:
+            self.pred_selection = self.decode_selection
+
+    @classmethod
+    def get_compatible_datamodules(cls) -> List[str]:
+        """
+        Return the list of compatible datamodule identifiers for this test plotter.
+
+        Returns
+        -------
+        list of str
+            Compatible datamodule identifiers (empty list means all datamodules are
+            compatible).
+        """
+        return cls._COMPATIBLE_DATAMODULES
+
+    @classmethod
+    def get_compatible_embeddings(cls) -> List[str]:
+        """
+        Return the list of compatible embedding model identifiers for this test plotter.
+
+        Returns
+        -------
+        list of str
+            Compatible embedding model identifiers (empty list means all embeddings
+            are compatible).
+        """
+        return cls._COMPATIBLE_EMBEDDINGS
+
+    def check_datamodule_compatibility(self, datamodule: Any) -> None:
+        """
+        Verify that ``datamodule`` is compatible with ``_COMPATIBLE_DATAMODULES``.
+
+        Parameters
+        ----------
+        datamodule : Any
+            DataModule instance or identifier string to validate.
+
+        Raises
+        ------
+        ValueError
+            If ``_COMPATIBLE_DATAMODULES`` is non-empty and ``datamodule`` is missing
+            or not listed in ``_COMPATIBLE_DATAMODULES``.
+        """
+        compatible_dmods = self.get_compatible_datamodules()
+        if not compatible_dmods:
+            return
+        if datamodule is None:
+            self.raise_error(
+                f"{type(self).__name__} requires a compatible datamodule "
+                f"{compatible_dmods}, but 'datamodule' was None."
+            )
+        dm_id = (
+            datamodule
+            if isinstance(datamodule, str)
+            else getattr(datamodule, "_IDENTIFIER", None)
+        )
+        dm_cls_name = (
+            datamodule if isinstance(datamodule, str) else type(datamodule).__name__
+        )
+        if dm_id not in compatible_dmods and dm_cls_name not in compatible_dmods:
+            self.raise_error(
+                f"Datamodule type '{dm_id or dm_cls_name}' is not compatible with "
+                f"{type(self).__name__}, which only supports {compatible_dmods}."
+            )
+
+    def check_embedding_compatibility(self, embedding_model: Any) -> None:
+        """
+        Verify that ``embedding_model`` is compatible with ``_COMPATIBLE_EMBEDDINGS``.
+
+        Parameters
+        ----------
+        embedding_model : Any
+            Embedding model instance or identifier string to validate.
+
+        Raises
+        ------
+        ValueError
+            If ``_COMPATIBLE_EMBEDDINGS`` is non-empty and ``embedding_model`` is
+            missing or not listed in ``_COMPATIBLE_EMBEDDINGS``.
+        """
+        compatible_embs = self.get_compatible_embeddings()
+        if not compatible_embs:
+            return
+        if embedding_model is None:
+            self.raise_error(
+                f"{type(self).__name__} requires a compatible embedding model "
+                f"{compatible_embs}, but 'embedding_model' was None."
+            )
+        emb_id = (
+            embedding_model
+            if isinstance(embedding_model, str)
+            else getattr(embedding_model, "_IDENTIFIER", None)
+        )
+        emb_cls_name = (
+            embedding_model
+            if isinstance(embedding_model, str)
+            else type(embedding_model).__name__
+        )
+        if emb_id not in compatible_embs and emb_cls_name not in compatible_embs:
+            self.raise_error(
+                f"Embedding model '{emb_id or emb_cls_name}' is not compatible with "
+                f"{type(self).__name__}, which only supports {compatible_embs}."
+            )
+
+    def check_module_compatibility(self) -> None:
+        """
+        Check that both ``self.datamodule`` and ``self.embedding_model`` satisfy
+        ``_COMPATIBLE_DATAMODULES`` and ``_COMPATIBLE_EMBEDDINGS``.
+        """
+        self.check_datamodule_compatibility(self.datamodule)
+        self.check_embedding_compatibility(self.embedding_model)
+
+    def _align_species_length(
+        self, species_ids: np.ndarray, target_len: Optional[int]
+    ) -> np.ndarray:
+        """
+        Align a 1-D ``species_ids`` array to ``target_len`` by repeating per-sequence
+        IDs across time steps (or striding per-frame IDs down to sequence level).
+        """
+        sids = np.asarray(species_ids).reshape(-1)
+        if target_len is None or target_len <= 0 or len(sids) == 0 or len(sids) == target_len:
+            return sids
+        if target_len > len(sids) and target_len % len(sids) == 0:
+            return np.repeat(sids, target_len // len(sids))
+        if len(sids) > target_len and len(sids) % target_len == 0:
+            return sids[:: len(sids) // target_len]
+        return sids[:target_len]
+
+    def _extract_species_ids(
+        self,
+        data: Any = None,
+        labels: Any = None,
+        meta: Any = None,
+        species_key: str = "species_id",
+        target_len: Optional[int] = None,
+    ) -> Optional[np.ndarray]:
+        """
+        Resolve 1-D integer ``species_id`` array from ``self.vals``, ``labels``,
+        ``meta``, or ``data``.
+        """
+        raw_sids = None
+        if hasattr(self, "vals") and isinstance(self.vals, dict) and species_key in self.vals:
+            raw_sids = self.vals[species_key]
+        elif isinstance(labels, dict) and species_key in labels:
+            raw_sids = self._convert_to_numpy(labels[species_key])
+        elif (
+            isinstance(labels, np.ndarray)
+            and labels.ndim == 2
+            and self.datamodule is not None
+            and hasattr(self.datamodule, "get_label_names")
+        ):
+            lnames = self.datamodule.get_label_names()
+            if species_key in lnames:
+                col_idx = lnames.index(species_key)
+                if col_idx < labels.shape[1]:
+                    raw_sids = labels[:, col_idx]
+        if raw_sids is None and isinstance(meta, dict) and species_key in meta:
+            raw_sids = self._convert_to_numpy(meta[species_key])
+        if raw_sids is None:
+            if isinstance(data, dict) and species_key in data:
+                raw_sids = self._convert_to_numpy(data[species_key])
+            elif hasattr(data, species_key):
+                raw_sids = self._convert_to_numpy(getattr(data, species_key))
+
+        if raw_sids is None:
+            return None
+
+        sids = np.asarray(raw_sids).reshape(-1)
+        finite_mask = np.isfinite(sids)
+        if not np.all(finite_mask):
+            sids = np.where(finite_mask, sids, -1)
+        sids = sids.astype(int)
+        return self._align_species_length(sids, target_len)
+
+    def _decode_predictions(
+        self,
+        pred: Any,
+        species_ids: Optional[np.ndarray] = None,
+    ) -> Union[np.ndarray, Dict[str, np.ndarray], None]:
+        """
+        Decode accumulated latent predictions using ``self.embedding_model``.
+
+        Parameters
+        ----------
+        pred : numpy.ndarray or torch.Tensor or None
+            Accumulated latent predictions of shape ``(n_samples, latent_dim)``.
+        species_ids : numpy.ndarray, optional
+            Optional per-sample or per-sequence species IDs forwarded to multi-species
+            decoders that accept ``species_id``.
+
+        Returns
+        -------
+        numpy.ndarray or dict of str to numpy.ndarray or None
+            Decoded predictions converted to NumPy arrays (either a 2-D array or a
+            dictionary of arrays such as ``{'bond_dist': ..., 'angle': ...,
+            'dihedral_cos': ..., 'dihedral_sin': ...}``).
+        """
+        if pred is None or self.embedding_model is None:
+            return pred
+
+        if isinstance(pred, np.ndarray) and pred.dtype == object:
+            return pred
+
+        import inspect
+
+        model_dtype = get_model_dtype(self.embedding_model)
+        try:
+            device = next(self.embedding_model.parameters()).device
+        except StopIteration:
+            device = torch.device("cpu")
+
+        pred_tensor = torch.as_tensor(pred, dtype=model_dtype, device=device)
+        if pred_tensor.ndim > 2:
+            pred_tensor = pred_tensor.reshape(-1, pred_tensor.shape[-1])
+
+        sid_tensor = None
+        if species_ids is not None and len(species_ids) > 0:
+            aligned_sids = self._align_species_length(species_ids, pred_tensor.shape[0])
+            if len(aligned_sids) == pred_tensor.shape[0]:
+                sid_tensor = torch.as_tensor(aligned_sids, dtype=torch.long, device=device)
+
+        with torch.no_grad():
+            if hasattr(self.embedding_model, "get_decoded"):
+                sig = inspect.signature(self.embedding_model.get_decoded)
+                if sid_tensor is not None and "species_id" in sig.parameters:
+                    decoded = self.embedding_model.get_decoded(
+                        pred_tensor, species_id=sid_tensor
+                    )
+                else:
+                    decoded = self.embedding_model.get_decoded(pred_tensor)
+            else:
+                decoded = self.embedding_model(pred_tensor)
+
+        if isinstance(decoded, dict):
+            return {k: self._convert_data(v) for k, v in decoded.items()}
+        return self._convert_data(decoded)
+
+    def _prepare_labels_for_selection(
+        self, labels: Union[Dict[str, np.ndarray], np.ndarray, None]
+    ) -> Union[Dict[str, np.ndarray], np.ndarray, None]:
+        """
+        Format accumulated labels to match the index type in ``self.labels_selection``.
+
+        When ``labels`` is collected as a dictionary mapping column names to 1-D
+        arrays (the default in :meth:`CEModelBase._plot_test_batch`) but
+        ``self.labels_selection`` specifies integer column indices, stacks the
+        label columns into a 2-D NumPy array so integer indexing succeeds.
+
+        Parameters
+        ----------
+        labels : dict of str to numpy.ndarray or numpy.ndarray or None
+            Accumulated ground-truth labels.
+
+        Returns
+        -------
+        dict of str to numpy.ndarray or numpy.ndarray or None
+            Labels formatted for :meth:`BasePlotter._parse_selection`.
+        """
+        if (
+            isinstance(labels, dict)
+            and isinstance(self.labels_selection, dict)
+            and len(self.labels_selection) > 0
+        ):
+            first_sel_val = next(iter(self.labels_selection.values()))
+            if isinstance(first_sel_val, int):
+                if len(labels) == 0:
+                    return np.empty((0, 0))
+                return np.column_stack(
+                    [self._convert_to_numpy(v).reshape(-1) for v in labels.values()]
+                )
+        return labels
+
+    def _resolve_species_name_map(
+        self, unique_species: np.ndarray, plot_cfg: Optional[Dict[str, Any]] = None
+    ) -> Dict[int, str]:
+        """
+        Build a mapping from integer ``species_id`` to human-readable species name.
+        """
+        species_names: Dict[int, str] = {}
+        if plot_cfg and isinstance(plot_cfg.get("species_names"), dict):
+            for k, v in plot_cfg["species_names"].items():
+                species_names[int(k)] = str(v)
+        elif plot_cfg and isinstance(plot_cfg.get("species_names"), (list, tuple)):
+            for i, v in enumerate(plot_cfg["species_names"]):
+                species_names[i] = str(v)
+        elif self.datamodule is not None and hasattr(self.datamodule, "get_species_names"):
+            names_list = self.datamodule.get_species_names()
+            if hasattr(self.datamodule, "get_species_ids"):
+                ids_list = self.datamodule.get_species_ids()
+                species_names = {int(sid): str(name) for sid, name in zip(ids_list, names_list)}
+            else:
+                species_names = {i: str(name) for i, name in enumerate(names_list)}
+
+        for s in unique_species:
+            s_int = int(s)
+            if s_int not in species_names:
+                species_names[s_int] = f"species_{s_int}"
+        return species_names
+
+    def _plot_species_distributions(
+        self,
+        data: Any = None,
+        labels: Any = None,
+        meta: Any = None,
+    ) -> None:
+        """
+        Generate species distribution bar plots and stratified variable plots
+        (``boxplot``, ``violin``, ``hist``) configured via ``plots_species_cb``.
+        """
+        if not self.plots_species_cb:
+            return
+
+        import matplotlib.pyplot as plt
+
+        for plot_cfg in self.plots_species_cb:
+            name = plot_cfg.get("name", "species_plot")
+            plot_type = plot_cfg.get("type", "count").lower()
+            species_key = plot_cfg.get("species_key", "species_id")
+            var_name = (
+                plot_cfg.get("variable")
+                or plot_cfg.get("label")
+                or plot_cfg.get("y")
+            )
+
+            species_ids = self._extract_species_ids(
+                data=data, labels=labels, meta=meta, species_key=species_key
+            )
+            if species_ids is None or len(species_ids) == 0:
+                self.log_warn(
+                    f"plots_species_cb '{name}' requested, but no '{species_key}' found."
+                )
+                continue
+
+            unique_species = np.unique(species_ids)
+            species_names = self._resolve_species_name_map(unique_species, plot_cfg)
+
+            fig, ax = plt.subplots(figsize=(7, 5))
+
+            if plot_type in ("count", "distribution", "bar"):
+                total = max(1, len(species_ids))
+                counts = [int(np.sum(species_ids == s)) for s in unique_species]
+                x_labels = [species_names[int(s)] for s in unique_species]
+                bars = ax.bar(
+                    x_labels, counts, color="steelblue", edgecolor="black", alpha=0.8
+                )
+                ax.set_ylabel("Count")
+                ax.set_title(plot_cfg.get("title", f"Species Distribution ({name})"))
+                for bar, cnt in zip(bars, counts):
+                    yval = bar.get_height()
+                    pct = 100.0 * cnt / total
+                    ax.text(
+                        bar.get_x() + bar.get_width() / 2.0,
+                        yval,
+                        f"{cnt} ({pct:.1f}%)",
+                        ha="center",
+                        va="bottom",
+                    )
+                for s, cnt in zip(unique_species, counts):
+                    s_label = species_names[int(s)]
+                    self.set_metric(f"{name}_{s_label}_count", float(cnt))
+                    self.set_metric(f"{name}_{s_label}_fraction", float(cnt) / total)
+
+            elif plot_type in ("stratified", "boxplot", "violin", "hist", "histogram"):
+                if not hasattr(self, "vals") or var_name is None or var_name not in self.vals:
+                    self.log_warn(
+                        f"Variable '{var_name}' not found in vals for stratified plot '{name}'."
+                    )
+                    plt.close(fig)
+                    continue
+
+                y_vals = np.asarray(self.vals[var_name]).reshape(-1)
+                s_sub = self._align_species_length(species_ids, len(y_vals))
+                min_len = min(len(y_vals), len(s_sub))
+                y_sub = y_vals[:min_len]
+                s_sub = s_sub[:min_len]
+
+                data_by_species: List[np.ndarray] = []
+                x_labels: List[str] = []
+                for s in unique_species:
+                    mask = s_sub == s
+                    vals_s = y_sub[mask]
+                    vals_s = vals_s[np.isfinite(vals_s)]
+                    if len(vals_s) == 0:
+                        continue
+                    s_label = species_names[int(s)]
+                    data_by_species.append(vals_s)
+                    x_labels.append(s_label)
+                    self.set_metric(
+                        f"{name}_{s_label}_{var_name}_mean", float(np.mean(vals_s))
+                    )
+                    self.set_metric(
+                        f"{name}_{s_label}_{var_name}_std", float(np.std(vals_s))
+                    )
+
+                if len(data_by_species) == 0:
+                    self.log_warn(
+                        f"No finite values found for variable '{var_name}' in plot '{name}'."
+                    )
+                    plt.close(fig)
+                    continue
+
+                if plot_type in ("stratified", "boxplot"):
+                    ax.boxplot(data_by_species, tick_labels=x_labels)
+                    ax.set_ylabel(var_name)
+                elif plot_type == "violin":
+                    ax.violinplot(
+                        data_by_species,
+                        showmeans=True,
+                        showmedians=True,
+                    )
+                    ax.set_xticks(range(1, len(x_labels) + 1))
+                    ax.set_xticklabels(x_labels)
+                    ax.set_ylabel(var_name)
+                elif plot_type in ("hist", "histogram"):
+                    bins = int(plot_cfg.get("bins", 30))
+                    density = bool(plot_cfg.get("density", True))
+                    for vals_s, s_label in zip(data_by_species, x_labels):
+                        ax.hist(
+                            vals_s,
+                            bins=bins,
+                            alpha=0.5,
+                            label=s_label,
+                            density=density,
+                            edgecolor="black",
+                        )
+                    ax.set_xlabel(var_name)
+                    ax.set_ylabel("Density" if density else "Count")
+                    ax.legend()
+
+                ax.set_title(plot_cfg.get("title", f"{var_name} by Species ({name})"))
+                ax.grid(True, linestyle="--", alpha=0.6)
+            else:
+                self.log_warn(f"Unsupported species plot type '{plot_type}' in '{name}'.")
+                plt.close(fig)
+                continue
+
+            fig.tight_layout()
+            self.log_image(fig, name)
+            plt.close(fig)
+
+    def plot(
+        self,
+        data: Any,
+        latent: Any,
+        pred: Any,
+        labels: Any,
+        meta: Any,
+    ) -> None:
+        """
+        Decode accumulated predictions and execute :meth:`SimplePlotter.plot`
+        and species distribution plots.
+
+        Parameters
+        ----------
+        data : Any
+            Accumulated inputs.
+        latent : dict or numpy.ndarray
+            Accumulated latent representations.
+        pred : numpy.ndarray
+            Accumulated latent predictions from the propagator.
+        labels : dict or numpy.ndarray
+            Accumulated ground-truth labels.
+        meta : dict
+            Accumulated metadata.
+        """
+        if self.decode_selection is not None and self.pred_selection is None:
+            self.pred_selection = self.decode_selection
+
+        raw_sids = self._extract_species_ids(data=data, labels=labels, meta=meta)
+        decoded_pred = self._decode_predictions(pred, species_ids=raw_sids)
+        prepared_labels = self._prepare_labels_for_selection(labels)
+
+        has_selections = any(
+            sel is not None
+            for sel in (
+                self.labels_selection,
+                self.latents_selection,
+                self.pred_selection,
+                self.meta_selection,
+            )
+        )
+        if has_selections:
+            try:
+                parsed_labels = self._parse_selection(
+                    self.labels_selection, prepared_labels, "labels"
+                )
+                parsed_latent = self._parse_selection(
+                    self.latents_selection, latent, "latent"
+                )
+                parsed_pred = self._parse_selection(
+                    self.pred_selection, decoded_pred, "pred"
+                )
+                parsed_meta = self._parse_selection(
+                    self.meta_selection, meta, "meta"
+                )
+                self.vals = {
+                    **parsed_labels,
+                    **parsed_latent,
+                    **parsed_pred,
+                    **parsed_meta,
+                }
+                if raw_sids is not None and "species_id" not in self.vals and len(self.vals) > 0:
+                    target_len = len(next(iter(self.vals.values())))
+                    self.vals["species_id"] = self._align_species_length(
+                        raw_sids, target_len
+                    )
+                if len(self.vals) > 0:
+                    self.plot_vals()
+            except Exception as e:
+                self.log_exception(f"Error occurred while parsing selections: {e}")
+        else:
+            self.vals = {}
+            if raw_sids is not None:
+                self.vals["species_id"] = raw_sids
+
+        self._plot_species_distributions(data=data, labels=labels, meta=meta)
