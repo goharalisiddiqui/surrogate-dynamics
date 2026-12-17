@@ -1,7 +1,9 @@
-from typing import Any, Dict, List, Tuple, Union
+import math
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 from matplotlib import pyplot as plt
+from sklearn.decomposition import PCA
 
 from collective_encoder.dataanalysers.simple import SimpleDataAnalyser
 
@@ -38,6 +40,16 @@ class TimeseriesDataAnalyser(SimpleDataAnalyser):
         "plot_trajectories": True,
         "plot_timeseries": True,
         "plot_histograms": True,
+        "plot_temporal_diagnostics": False,
+        "plot_latent_embedding": False,
+        "plot_species_pc_trajectories": False,
+        "plot_variance_spectrum": False,
+        "plot_scale_audit": False,
+        "species_names": None,
+        "n_pcs": 3,
+        "n_embedding_trajectories": 3,
+        "max_embedding_points": 6000,
+        "embedding_method": "pca",
     }
 
     plot_correlation = SimpleDataAnalyser._plot_correlation
@@ -100,7 +112,161 @@ class TimeseriesDataAnalyser(SimpleDataAnalyser):
         ):
             lbl_arr = np.repeat(lbl_arr, self._traj_array.shape[1], axis=0)
 
+        self._species_ids = self._extract_species_ids(
+            data, n_sequences=int(self._traj_array.shape[0])
+        )
+        self._species_names_map = self._resolve_species_names(self._species_ids)
+
         return datapoints_2d, lbl_arr
+
+    def _extract_species_ids(
+        self, data: Any, n_sequences: int
+    ) -> Optional[np.ndarray]:
+        """Extract per-sequence integer species IDs from ``data`` when available.
+
+        Parameters
+        ----------
+        data : Any
+            Dataset split passed to :meth:`write_data`.
+        n_sequences : int
+            Number of sequences in ``self._traj_array``.
+
+        Returns
+        -------
+        numpy.ndarray or None
+            1-D integer array of shape ``(n_sequences,)`` when species metadata
+            is available, otherwise ``None``.
+        """
+        samples = getattr(data, "samples", None)
+        if isinstance(samples, list) and len(samples) == n_sequences:
+            if len(samples) > 0 and isinstance(samples[0], dict) and "species_id" in samples[0]:
+                sids = []
+                for s in samples:
+                    raw = s.get("species_id")
+                    if raw is None:
+                        sids.append(0)
+                    elif hasattr(raw, "item"):
+                        sids.append(int(raw.item()))
+                    else:
+                        sids.append(int(raw))
+                return np.asarray(sids, dtype=np.int64)
+
+        dm_args = self.datamodule_args or {}
+        has_multi_readers = isinstance(dm_args.get("datareaders"), list) and len(
+            dm_args["datareaders"]
+        ) > 1
+        static_cov = getattr(data, "static_covariates", None)
+        if has_multi_readers and static_cov is not None:
+            sc_arr = np.asarray(static_cov)
+            if sc_arr.ndim == 2 and len(sc_arr) == n_sequences and sc_arr.shape[1] >= 1:
+                return np.rint(sc_arr[:, -1]).astype(np.int64)
+
+        return None
+
+    def _resolve_species_names(
+        self, species_ids: Optional[np.ndarray]
+    ) -> Dict[int, str]:
+        """Build a mapping from integer ``species_id`` to display name.
+
+        Auto-discovers names from ``datamodule_args['datareaders']`` and applies
+        any explicit overrides provided in ``self.species_names``.
+
+        Parameters
+        ----------
+        species_ids : numpy.ndarray or None
+            Per-sequence integer species IDs, or ``None`` for single-species data.
+
+        Returns
+        -------
+        dict of int to str
+            Mapping from each species ID to a human-readable label.
+        """
+        names: Dict[int, str] = {}
+        dm_args = self.datamodule_args or {}
+        datareaders = dm_args.get("datareaders")
+        if isinstance(datareaders, list):
+            for idx, entry in enumerate(datareaders):
+                if isinstance(entry, dict):
+                    sid = int(entry.get("species_id", idx))
+                    name = entry.get("name") or f"species_{sid}"
+                    names[sid] = str(name)
+
+        if isinstance(self.species_names, dict):
+            for k, v in self.species_names.items():
+                names[int(k)] = str(v)
+
+        if species_ids is not None:
+            for sid in np.unique(species_ids):
+                sid_int = int(sid)
+                names.setdefault(sid_int, f"species_{sid_int}")
+        elif not names:
+            names[0] = "all"
+
+        return names
+
+    def _resolve_chunk_lengths(self) -> Tuple[Optional[int], Optional[int], int]:
+        """Resolve ``(context_length, prediction_length, n_seq_per_sample)`` from config.
+
+        Checks both top-level ``datamodule_args`` keys (``input_chunk_length`` /
+        ``context_length``) and nested ``dataset_args`` so ``ATOMISTIC_DARTS``
+        datasets render context/prediction split markers accurately.
+
+        Returns
+        -------
+        tuple of (int or None, int or None, int)
+            ``(input_chunk_length, output_chunk_length, n_seq_per_sample)``.
+        """
+        dm_args = self.datamodule_args or {}
+        ds_args = dm_args.get("dataset_args") or {}
+
+        input_chunk = (
+            dm_args.get("input_chunk_length")
+            or dm_args.get("context_length")
+            or ds_args.get("context_length")
+        )
+        output_chunk = (
+            dm_args.get("output_chunk_length")
+            or dm_args.get("prediction_length")
+            or ds_args.get("prediction_length")
+        )
+        n_seq = int(dm_args.get("n_seq_per_sample") or 1)
+        return (
+            int(input_chunk) if input_chunk is not None else None,
+            int(output_chunk) if output_chunk is not None else None,
+            n_seq,
+        )
+
+    def _get_species_groups(
+        self, n_sequences: int
+    ) -> Tuple[np.ndarray, List[int], Dict[int, str]]:
+        """Return ``(species_ids, unique_species_list, species_names_map)`` with single-species fallback.
+
+        Parameters
+        ----------
+        n_sequences : int
+            Total number of sequences in the current split.
+
+        Returns
+        -------
+        tuple of (numpy.ndarray, list of int, dict of int to str)
+            Species ID array of shape ``(n_sequences,)``, sorted unique species
+            IDs, and species label mapping.
+        """
+        sids = getattr(self, "_species_ids", None)
+        names = getattr(self, "_species_names_map", None) or {}
+        if sids is None or len(sids) != n_sequences:
+            sids = np.zeros(n_sequences, dtype=np.int64)
+            names = {0: names.get(0, "all")}
+        uniq = [int(s) for s in np.unique(sids)]
+        for s in uniq:
+            names.setdefault(s, f"species_{s}")
+        return sids, uniq, names
+
+    @staticmethod
+    def _species_palette(n_species: int) -> List[Any]:
+        """Return a distinct matplotlib color palette for ``n_species`` groups."""
+        cmap = plt.get_cmap("tab10" if n_species <= 10 else "tab20")
+        return [cmap(i % cmap.N) for i in range(max(1, n_species))]
 
     def _resolve_sequence_length(self, default: int = 1) -> int:
         """
@@ -184,6 +350,19 @@ class TimeseriesDataAnalyser(SimpleDataAnalyser):
         if self.plot_histograms:
             self._plot_histograms(self.vals, suffix=suffix)
 
+        traj = getattr(self, "_traj_array", None)
+        if traj is not None and traj.ndim == 3 and len(traj) > 0:
+            if self.plot_temporal_diagnostics and traj.shape[1] > 1:
+                self._plot_temporal_diagnostics(traj, suffix=suffix)
+            if self.plot_latent_embedding and traj.shape[2] >= 2:
+                self._plot_latent_embedding(traj, suffix=suffix)
+            if self.plot_species_pc_trajectories and traj.shape[1] > 1:
+                self._plot_species_pc_trajectories(traj, suffix=suffix)
+            if self.plot_variance_spectrum and traj.shape[2] >= 1:
+                self._plot_variance_spectrum(traj, suffix=suffix)
+            if self.plot_scale_audit:
+                self._plot_scale_audit(traj, suffix=suffix)
+
     def _plot_sample_trajectories(
         self,
         traj_array: np.ndarray,
@@ -198,10 +377,7 @@ class TimeseriesDataAnalyser(SimpleDataAnalyser):
         n_samples = min(int(self.n_samples), n_total)
         sample_indices = np.linspace(0, n_total - 1, num=n_samples, dtype=int)
 
-        dm_args = self.datamodule_args or {}
-        input_chunk = dm_args.get("input_chunk_length", None)
-        output_chunk = dm_args.get("output_chunk_length", None)
-        n_seq = dm_args.get("n_seq_per_sample", 1)
+        input_chunk, output_chunk, n_seq = self._resolve_chunk_lengths()
 
         n_feats = len(feature_map)
         fig, axes = plt.subplots(
@@ -379,4 +555,561 @@ class TimeseriesDataAnalyser(SimpleDataAnalyser):
         )
         fig.tight_layout()
         self.log_image(fig, f"histograms{suffix}")
+        plt.close(fig)
+
+    # ------------------------------------------------------------------
+    # Extended Multi-Species & Latent Trajectory Diagnostics (Plots 1-5)
+    # ------------------------------------------------------------------
+
+    def _plot_temporal_diagnostics(
+        self,
+        traj_array: np.ndarray,
+        suffix: str = "",
+    ) -> None:
+        """Plot per-species lag-tau autocorrelation and 1-step jump norms (Plot 1).
+
+        Verifies temporal contiguity and whether the forecast horizon matches
+        the intrinsic autocorrelation timescale of each species.
+
+        Parameters
+        ----------
+        traj_array : numpy.ndarray
+            3-D trajectory array of shape ``(N, T, D)``.
+        suffix : str, default=""
+            Split suffix appended to saved image filename.
+        """
+        n_total, seq_len, _ = traj_array.shape
+        sids, uniq_species, names = self._get_species_groups(n_total)
+        colors = self._species_palette(len(uniq_species))
+        _, output_chunk, _ = self._resolve_chunk_lengths()
+
+        lags = np.arange(1, seq_len)
+        fig, (ax_acf, ax_step) = plt.subplots(1, 2, figsize=(14, 5.2))
+
+        step_distributions: List[np.ndarray] = []
+        step_labels: List[str] = []
+
+        for color, sid in zip(colors, uniq_species):
+            sub = traj_array[sids == sid]  # (N_s, T, D)
+            flat = sub.reshape(-1, sub.shape[-1])
+            finite_rows = np.all(np.isfinite(flat), axis=1)
+            if not finite_rows.any():
+                continue
+            flat_f = flat[finite_rows]
+            mu = flat_f.mean(axis=0)
+            var = flat_f.var(axis=0)
+            active = var > 1e-12
+            if not active.any():
+                acf_vals = np.zeros(len(lags), dtype=np.float64)
+            else:
+                centered = sub[:, :, active] - mu[None, None, active]
+                denom = var[active]
+                acf_vals = np.empty(len(lags), dtype=np.float64)
+                for idx, lag in enumerate(lags):
+                    prod = centered[:, :-lag, :] * centered[:, lag:, :]
+                    cov = np.nanmean(prod, axis=(0, 1))
+                    acf_vals[idx] = float(np.nanmean(cov / denom))
+
+            sp_name = names[sid]
+            acf_1 = acf_vals[0] if len(acf_vals) > 0 else float("nan")
+            ax_acf.plot(
+                lags,
+                acf_vals,
+                marker="o",
+                markersize=3,
+                linewidth=1.5,
+                color=color,
+                label=f"{sp_name} (lag1={acf_1:.2f})",
+            )
+
+            diffs = np.diff(sub, axis=1)  # (N_s, T-1, D)
+            step_norms = np.linalg.norm(diffs, axis=-1).ravel()
+            step_norms = step_norms[np.isfinite(step_norms)]
+            # Compare 1-step jump norm to species RMS distance from centroid
+            spread = float(np.sqrt(np.mean(np.sum((flat_f - mu) ** 2, axis=-1))))
+            med_step = float(np.median(step_norms)) if len(step_norms) > 0 else 0.0
+            ratio = med_step / spread if spread > 1e-12 else 0.0
+            step_distributions.append(step_norms if len(step_norms) > 0 else np.array([0.0]))
+            step_labels.append(f"{sp_name}\n(r={ratio:.2f})")
+
+        ax_acf.axhline(0.0, color="gray", linestyle=":", linewidth=0.9)
+        if output_chunk is not None and 1 <= output_chunk < seq_len:
+            ax_acf.axvline(
+                output_chunk,
+                color="black",
+                linestyle="--",
+                linewidth=1.1,
+                label=f"horizon (lag={output_chunk})",
+            )
+        ax_acf.set_xlabel("Lag (time steps)")
+        ax_acf.set_ylabel("Mean Autocorrelation ACF(lag)")
+        ax_acf.set_title("Per-Species Latent Autocorrelation")
+        ax_acf.set_ylim(-0.2, 1.05)
+        ax_acf.grid(True, linestyle="--", alpha=0.3)
+        ax_acf.legend(loc="lower left", fontsize=7.5, ncol=2 if len(uniq_species) > 5 else 1)
+
+        if step_distributions:
+            bp = ax_step.boxplot(
+                step_distributions,
+                patch_artist=True,
+                showfliers=False,
+            )
+            for patch, color in zip(bp["boxes"], colors[: len(step_distributions)]):
+                patch.set_facecolor(color)
+                patch.set_alpha(0.65)
+            ax_step.set_xticks(np.arange(1, len(step_labels) + 1))
+            ax_step.set_xticklabels(step_labels, rotation=30, ha="right", fontsize=8)
+        ax_step.set_ylabel(r"1-Step Jump Norm $\|z_{t+1} - z_t\|_2$")
+        ax_step.set_title("Step-Size Distribution (r = median_step / species_spread)")
+        ax_step.grid(True, axis="y", linestyle="--", alpha=0.3)
+
+        title_label = getattr(self, "label", "")
+        fig.suptitle(
+            f"Temporal Smoothness & Contiguity Diagnostics ({title_label})"
+            if title_label
+            else "Temporal Smoothness & Contiguity Diagnostics",
+            fontsize=12,
+        )
+        fig.tight_layout()
+        self.log_image(fig, f"temporal_diagnostics{suffix}")
+        plt.close(fig)
+
+    def _fit_or_transform_shared_pca(self, flat_finite: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Fit a 2-D PCA basis on the first split (typically ``train``) and reuse across splits.
+
+        Parameters
+        ----------
+        flat_finite : numpy.ndarray
+            Finite 2-D feature matrix of shape ``(M, D)``.
+
+        Returns
+        -------
+        tuple of (numpy.ndarray, numpy.ndarray)
+            2-D projected coordinates ``(M, 2)`` and explained variance ratio ``(2,)``.
+        """
+        pca = getattr(self, "_shared_pca_2d", None)
+        if pca is None or getattr(self, "label", "") == "train":
+            n_comp = min(2, flat_finite.shape[0], flat_finite.shape[1])
+            pca = PCA(n_components=n_comp)
+            proj = pca.fit_transform(flat_finite)
+            self._shared_pca_2d = pca
+        else:
+            proj = pca.transform(flat_finite)
+        if proj.shape[1] < 2:
+            proj = np.pad(proj, ((0, 0), (0, 2 - proj.shape[1])), mode="constant")
+        var_ratio = np.asarray(pca.explained_variance_ratio_, dtype=np.float64)
+        if len(var_ratio) < 2:
+            var_ratio = np.pad(var_ratio, (0, 2 - len(var_ratio)), mode="constant")
+        return proj, var_ratio
+
+    def _plot_latent_embedding(
+        self,
+        traj_array: np.ndarray,
+        suffix: str = "",
+    ) -> None:
+        """Plot 2-D PCA (and optional UMAP) latent space colored by species with trajectory arrows (Plot 2).
+
+        Parameters
+        ----------
+        traj_array : numpy.ndarray
+            3-D trajectory array of shape ``(N, T, D)``.
+        suffix : str, default=""
+            Split suffix appended to saved image filename.
+        """
+        n_total, seq_len, n_feat = traj_array.shape
+        sids, uniq_species, names = self._get_species_groups(n_total)
+        colors = self._species_palette(len(uniq_species))
+
+        flat = traj_array.reshape(n_total * seq_len, n_feat)
+        flat_sids = np.repeat(sids, seq_len)
+        finite_mask = np.all(np.isfinite(flat), axis=1)
+        if finite_mask.sum() < 2:
+            return
+
+        flat_clean = np.where(np.isfinite(flat), flat, 0.0)
+        proj_all, var_ratio = self._fit_or_transform_shared_pca(flat_clean)
+        proj_3d = proj_all.reshape(n_total, seq_len, 2)
+
+        def _render_2d_map(
+            coords_2d: np.ndarray,
+            traj_2d: np.ndarray,
+            xlabel: str,
+            ylabel: str,
+            title_prefix: str,
+            img_name: str,
+        ) -> None:
+            fig, ax = plt.subplots(figsize=(9, 7))
+            rng = np.random.default_rng(0)
+            max_pts = int(self.max_embedding_points or 6000)
+            valid_idx = np.flatnonzero(finite_mask)
+            if len(valid_idx) > max_pts:
+                valid_idx = rng.choice(valid_idx, size=max_pts, replace=False)
+
+            n_traj_overlay = max(0, int(self.n_embedding_trajectories or 0))
+            for color, sid in zip(colors, uniq_species):
+                sp_pts = valid_idx[flat_sids[valid_idx] == sid]
+                if len(sp_pts) > 0:
+                    ax.scatter(
+                        coords_2d[sp_pts, 0],
+                        coords_2d[sp_pts, 1],
+                        s=8,
+                        alpha=0.35,
+                        color=color,
+                        label=names[sid],
+                        rasterized=True,
+                    )
+                    cx = float(np.median(coords_2d[sp_pts, 0]))
+                    cy = float(np.median(coords_2d[sp_pts, 1]))
+                    ax.text(
+                        cx,
+                        cy,
+                        names[sid],
+                        fontsize=8,
+                        fontweight="bold",
+                        ha="center",
+                        va="center",
+                        bbox=dict(boxstyle="round,pad=0.2", facecolor="white", alpha=0.7, edgecolor="none"),
+                    )
+
+                if n_traj_overlay > 0 and seq_len > 1:
+                    sp_seq_idx = np.flatnonzero(sids == sid)
+                    if len(sp_seq_idx) > 0:
+                        pick = sp_seq_idx[
+                            np.linspace(
+                                0,
+                                len(sp_seq_idx) - 1,
+                                num=min(n_traj_overlay, len(sp_seq_idx)),
+                                dtype=int,
+                            )
+                        ]
+                        for seq_i in pick:
+                            path = traj_2d[seq_i]
+                            if not np.all(np.isfinite(path)):
+                                continue
+                            ax.plot(
+                                path[:, 0],
+                                path[:, 1],
+                                color="black",
+                                linewidth=0.9,
+                                alpha=0.75,
+                            )
+                            ax.scatter(
+                                path[0, 0],
+                                path[0, 1],
+                                color=color,
+                                edgecolor="black",
+                                s=24,
+                                zorder=5,
+                            )
+                            ax.annotate(
+                                "",
+                                xy=(path[-1, 0], path[-1, 1]),
+                                xytext=(path[-2, 0], path[-2, 1]),
+                                arrowprops=dict(arrowstyle="->", color="black", lw=1.0),
+                            )
+
+            ax.set_xlabel(xlabel)
+            ax.set_ylabel(ylabel)
+            title_label = getattr(self, "label", "")
+            ax.set_title(f"{title_prefix} ({title_label})" if title_label else title_prefix)
+            ax.grid(True, linestyle="--", alpha=0.3)
+            ax.legend(
+                loc="best",
+                fontsize=8,
+                markerscale=2.0,
+                ncol=2 if len(uniq_species) > 5 else 1,
+            )
+            fig.tight_layout()
+            self.log_image(fig, img_name)
+            plt.close(fig)
+
+        _render_2d_map(
+            coords_2d=proj_all,
+            traj_2d=proj_3d,
+            xlabel=f"PC1 ({100.0 * var_ratio[0]:.1f}% var)",
+            ylabel=f"PC2 ({100.0 * var_ratio[1]:.1f}% var)",
+            title_prefix="Latent Space PCA Embedding by Species",
+            img_name=f"latent_embedding_pca{suffix}",
+        )
+
+        if str(self.embedding_method).strip().lower() == "both":
+            try:
+                import umap  # type: ignore
+
+                max_u = min(int(self.max_embedding_points or 6000), len(flat_clean))
+                rng = np.random.default_rng(0)
+                sub_idx = (
+                    rng.choice(len(flat_clean), size=max_u, replace=False)
+                    if len(flat_clean) > max_u
+                    else np.arange(len(flat_clean))
+                )
+                reducer = umap.UMAP(n_components=2, random_state=0)
+                u_coords = np.full((len(flat_clean), 2), np.nan, dtype=np.float64)
+                u_coords[sub_idx] = reducer.fit_transform(flat_clean[sub_idx])
+                _render_2d_map(
+                    coords_2d=u_coords,
+                    traj_2d=u_coords.reshape(n_total, seq_len, 2),
+                    xlabel="UMAP-1",
+                    ylabel="UMAP-2",
+                    title_prefix="Latent Space UMAP Embedding by Species",
+                    img_name=f"latent_embedding_umap{suffix}",
+                )
+            except ImportError:
+                self.log_warn(
+                    "embedding_method='both' requested UMAP, but 'umap-learn' is not installed; skipping UMAP.",
+                    once=True,
+                )
+
+    def _plot_species_pc_trajectories(
+        self,
+        traj_array: np.ndarray,
+        suffix: str = "",
+    ) -> None:
+        """Plot per-species representative trajectories in each species' top local PCs (Plot 3).
+
+        Parameters
+        ----------
+        traj_array : numpy.ndarray
+            3-D trajectory array of shape ``(N, T, D)``.
+        suffix : str, default=""
+            Split suffix appended to saved image filename.
+        """
+        n_total, seq_len, n_feat = traj_array.shape
+        sids, uniq_species, names = self._get_species_groups(n_total)
+        input_chunk, _, _ = self._resolve_chunk_lengths()
+
+        n_species = len(uniq_species)
+        ncols = 2 if n_species > 1 else 1
+        nrows = int(math.ceil(n_species / ncols))
+        fig, axes = plt.subplots(
+            nrows,
+            ncols,
+            figsize=(6.5 * ncols, max(3.2, 2.7 * nrows)),
+            sharex=True,
+            squeeze=False,
+        )
+        axes_flat = axes.ravel()
+        timesteps = np.arange(seq_len)
+        pc_colors = ["tab:blue", "tab:orange", "tab:green", "tab:red", "tab:purple"]
+        n_pcs_req = max(1, int(self.n_pcs or 3))
+        n_show_req = max(1, int(self.n_samples or 3))
+
+        for ax_idx, sid in enumerate(uniq_species):
+            ax = axes_flat[ax_idx]
+            sub = traj_array[sids == sid]  # (N_s, T, D)
+            n_s = len(sub)
+            flat = np.where(np.isfinite(sub.reshape(-1, n_feat)), sub.reshape(-1, n_feat), 0.0)
+            n_pcs = min(n_pcs_req, flat.shape[0], flat.shape[1])
+            if n_pcs >= 1 and flat.shape[0] >= 2:
+                pca = PCA(n_components=n_pcs)
+                pcs = pca.fit_transform(flat).reshape(n_s, seq_len, n_pcs)
+                var_r = pca.explained_variance_ratio_
+            else:
+                pcs = sub[:, :, :n_pcs]
+                var_r = np.zeros(n_pcs)
+
+            n_show = min(n_show_req, n_s)
+            pick = np.linspace(0, n_s - 1, num=n_show, dtype=int)
+            for pc_i in range(n_pcs):
+                c = pc_colors[pc_i % len(pc_colors)]
+                for j, seq_i in enumerate(pick):
+                    lbl = f"PC{pc_i + 1} ({100.0 * var_r[pc_i]:.0f}%)" if j == 0 else None
+                    ax.plot(
+                        timesteps,
+                        pcs[seq_i, :, pc_i],
+                        color=c,
+                        alpha=0.75 if j == 0 else 0.4,
+                        linewidth=1.3 if j == 0 else 0.9,
+                        label=lbl,
+                    )
+
+            if input_chunk is not None and 0 < input_chunk < seq_len:
+                ax.axvline(input_chunk - 0.5, color="black", linestyle="--", linewidth=1.0)
+                ax.axvspan(0, input_chunk - 0.5, color="tab:blue", alpha=0.05)
+                ax.axvspan(input_chunk - 0.5, seq_len - 1, color="tab:orange", alpha=0.05)
+
+            ax.set_title(f"{names[sid]} (n={n_s})", fontsize=10)
+            ax.set_ylabel("Local PC value")
+            ax.grid(True, linestyle="--", alpha=0.3)
+            ax.legend(loc="upper right", fontsize=7.5, ncol=min(n_pcs, 3))
+
+        for ax_idx in range(n_species, len(axes_flat)):
+            axes_flat[ax_idx].axis("off")
+
+        for col in range(ncols):
+            axes[-1, col].set_xlabel("Time step")
+
+        title_label = getattr(self, "label", "")
+        fig.suptitle(
+            f"Per-Species Top Local PC Trajectories ({title_label})"
+            if title_label
+            else "Per-Species Top Local PC Trajectories",
+            fontsize=12,
+        )
+        fig.tight_layout()
+        self.log_image(fig, f"species_pc_trajectories{suffix}")
+        plt.close(fig)
+
+    def _plot_variance_spectrum(
+        self,
+        traj_array: np.ndarray,
+        suffix: str = "",
+    ) -> None:
+        """Plot cumulative PCA variance spectrum and per-species per-dimension std heatmap (Plot 4).
+
+        Parameters
+        ----------
+        traj_array : numpy.ndarray
+            3-D trajectory array of shape ``(N, T, D)``.
+        suffix : str, default=""
+            Split suffix appended to saved image filename.
+        """
+        n_total, _, n_feat = traj_array.shape
+        sids, uniq_species, names = self._get_species_groups(n_total)
+        colors = self._species_palette(len(uniq_species))
+
+        fig, (ax_var, ax_hm) = plt.subplots(1, 2, figsize=(15, 5.2))
+
+        flat_all = traj_array.reshape(-1, n_feat)
+        flat_all = flat_all[np.all(np.isfinite(flat_all), axis=1)]
+        if len(flat_all) >= 2:
+            n_comp_all = min(n_feat, len(flat_all))
+            pca_all = PCA(n_components=n_comp_all).fit(flat_all)
+            cum_all = np.cumsum(pca_all.explained_variance_ratio_)
+            d95 = int(np.searchsorted(cum_all, 0.95) + 1)
+            d99 = int(np.searchsorted(cum_all, 0.99) + 1)
+            ax_var.plot(
+                np.arange(1, n_comp_all + 1),
+                cum_all,
+                color="black",
+                linewidth=2.2,
+                label=f"Global (d95={d95}, d99={d99})",
+            )
+
+        std_matrix = np.zeros((len(uniq_species), n_feat), dtype=np.float64)
+        for row_i, (color, sid) in enumerate(zip(colors, uniq_species)):
+            sub_flat = traj_array[sids == sid].reshape(-1, n_feat)
+            sub_flat = sub_flat[np.all(np.isfinite(sub_flat), axis=1)]
+            if len(sub_flat) >= 2:
+                std_matrix[row_i] = sub_flat.std(axis=0)
+                if len(uniq_species) > 1:
+                    n_comp_s = min(n_feat, len(sub_flat))
+                    cum_s = np.cumsum(PCA(n_components=n_comp_s).fit(sub_flat).explained_variance_ratio_)
+                    ax_var.plot(
+                        np.arange(1, n_comp_s + 1),
+                        cum_s,
+                        color=color,
+                        linewidth=1.1,
+                        alpha=0.8,
+                        label=names[sid],
+                    )
+
+        for thresh, ls in ((0.90, ":"), (0.95, "--"), (0.99, "-.")):
+            ax_var.axhline(thresh, color="gray", linestyle=ls, linewidth=0.9)
+        ax_var.set_xlabel("Number of Principal Components")
+        ax_var.set_ylabel("Cumulative Explained Variance")
+        ax_var.set_title("Effective Latent Dimensionality (PCA Spectrum)")
+        ax_var.set_ylim(0.0, 1.03)
+        ax_var.grid(True, linestyle="--", alpha=0.3)
+        ax_var.legend(loc="lower right", fontsize=7.5, ncol=2 if len(uniq_species) > 5 else 1)
+
+        im = ax_hm.imshow(std_matrix, aspect="auto", cmap="viridis", interpolation="nearest")
+        ax_hm.set_yticks(np.arange(len(uniq_species)))
+        ax_hm.set_yticklabels([names[sid] for sid in uniq_species], fontsize=8)
+        ax_hm.set_xlabel(f"Latent Dimension (0 .. {n_feat - 1})")
+        ax_hm.set_title("Per-Species, Per-Dimension Std Activity Heatmap")
+        cbar = fig.colorbar(im, ax=ax_hm)
+        cbar.set_label("Std across frames")
+
+        title_label = getattr(self, "label", "")
+        fig.suptitle(
+            f"Latent Variance Spectrum & Feature Activity ({title_label})"
+            if title_label
+            else "Latent Variance Spectrum & Feature Activity",
+            fontsize=12,
+        )
+        fig.tight_layout()
+        self.log_image(fig, f"variance_spectrum{suffix}")
+        plt.close(fig)
+
+    def _plot_scale_audit(
+        self,
+        traj_array: np.ndarray,
+        suffix: str = "",
+    ) -> None:
+        """Plot per-species sequence counts and latent scale/norm distributions (Plot 5).
+
+        Detects species imbalance, NaN/Inf contamination, or scale domination
+        under global normalization.
+
+        Parameters
+        ----------
+        traj_array : numpy.ndarray
+            3-D trajectory array of shape ``(N, T, D)``.
+        suffix : str, default=""
+            Split suffix appended to saved image filename.
+        """
+        n_total, _, _ = traj_array.shape
+        sids, uniq_species, names = self._get_species_groups(n_total)
+        colors = self._species_palette(len(uniq_species))
+
+        counts = [int(np.sum(sids == sid)) for sid in uniq_species]
+        n_nonfinite = int(np.sum(~np.isfinite(traj_array)))
+        labels = [names[sid] for sid in uniq_species]
+
+        fig, (ax_cnt, ax_scale) = plt.subplots(1, 2, figsize=(14, 5.2))
+
+        x_pos = np.arange(len(uniq_species))
+        bars = ax_cnt.bar(x_pos, counts, color=colors[: len(uniq_species)], alpha=0.8, edgecolor="black")
+        for bar, cnt in zip(bars, counts):
+            ax_cnt.text(
+                bar.get_x() + bar.get_width() / 2.0,
+                bar.get_height(),
+                str(cnt),
+                ha="center",
+                va="bottom",
+                fontsize=8,
+            )
+        ax_cnt.set_xticks(x_pos)
+        ax_cnt.set_xticklabels(labels, rotation=30, ha="right", fontsize=8)
+        ax_cnt.set_ylabel("Number of sequences")
+        ax_cnt.set_title(f"Species Balance (total={n_total}, non-finite values={n_nonfinite})")
+        ax_cnt.grid(True, axis="y", linestyle="--", alpha=0.3)
+
+        norm_dists: List[np.ndarray] = []
+        norm_labels: List[str] = []
+        for sid in uniq_species:
+            sub = traj_array[sids == sid]
+            frame_norms = np.linalg.norm(sub, axis=-1).ravel()
+            frame_norms = frame_norms[np.isfinite(frame_norms)]
+            vals = sub[np.isfinite(sub)]
+            vmin = float(np.min(vals)) if len(vals) > 0 else float("nan")
+            vmax = float(np.max(vals)) if len(vals) > 0 else float("nan")
+            norm_dists.append(frame_norms if len(frame_norms) > 0 else np.array([0.0]))
+            norm_labels.append(f"{names[sid]}\n[{vmin:.1f}, {vmax:.1f}]")
+
+        bp = ax_scale.boxplot(
+            norm_dists,
+            patch_artist=True,
+            showfliers=True,
+            flierprops=dict(marker=".", markersize=3, alpha=0.4),
+        )
+        for patch, color in zip(bp["boxes"], colors[: len(norm_dists)]):
+            patch.set_facecolor(color)
+            patch.set_alpha(0.65)
+        ax_scale.set_xticks(np.arange(1, len(norm_labels) + 1))
+        ax_scale.set_xticklabels(norm_labels, rotation=30, ha="right", fontsize=8)
+        ax_scale.set_ylabel(r"Frame Latent Norm $\|z_t\|_2$")
+        ax_scale.set_title("Per-Species Scale & Range Audit ([min, max] per channel)")
+        ax_scale.grid(True, axis="y", linestyle="--", alpha=0.3)
+
+        title_label = getattr(self, "label", "")
+        fig.suptitle(
+            f"Multi-Species Balance & Scale Audit ({title_label})"
+            if title_label
+            else "Multi-Species Balance & Scale Audit",
+            fontsize=12,
+        )
+        fig.tight_layout()
+        self.log_image(fig, f"scale_audit{suffix}")
         plt.close(fig)
