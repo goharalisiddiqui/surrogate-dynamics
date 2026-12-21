@@ -1,5 +1,6 @@
 import importlib
 import inspect
+import math
 import pkgutil
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -12,18 +13,21 @@ from darts.utils.data.torch_datasets.utils import (
     PLModuleInput,
     TorchTrainingSample,
 )
+from darts.utils.likelihood_models import QuantileRegression
+from gslibs.utils.common import get_init_args, get_required_init_args
 from torch import nn
 from tqdm import tqdm
 
 from collective_encoder import TENSOR_PRECISION
 from collective_encoder.common.registry import get_module
-from collective_encoder.models.neural_nets.base import CENetBase
-from gslibs.utils.common import get_init_args, get_required_init_args
 from surrogate_dynamics.finetuning.lora import (
     DEFAULT_LORA_TARGET_MODULES,
     apply_lora_to_module,
 )
-from surrogate_dynamics.likelihoods.resolver import likelihood_resolver
+from surrogate_dynamics.likelihoods.resolver import (
+    _find_likelihood_class,
+    likelihood_resolver,
+)
 from surrogate_dynamics.propagators.base import AutoregressivePropagatorBase
 
 
@@ -467,6 +471,201 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
             merged_likelihood_args.update(self.likelihood_args)
 
         return likelihood_resolver(raw_likelihood, merged_likelihood_args)
+
+    def _get_foundation_quantile_spec(self) -> Tuple[Optional[List[float]], int]:
+        """
+        Inspect ``self.propagator`` for pretrained quantile levels and any leading
+        index offset used by Darts :class:`FoundationModel` modules.
+
+        Returns
+        -------
+        tuple of (list of float or None, int)
+            ``(pretrained_quantiles, index_offset)`` where ``pretrained_quantiles``
+            is ``None`` for non-foundation Darts modules. For ``_TimesFM2p5Module``,
+            ``index_offset`` is ``1`` because index ``0`` holds the unused mean.
+        """
+        prop = getattr(self, "propagator", None)
+        if prop is None:
+            return None, 0
+
+        # TimesFM 2.5: config.quantiles with +1 offset for leading mean channel
+        cfg = getattr(prop, "config", None)
+        if cfg is not None and hasattr(cfg, "quantiles"):
+            offset = 1 if hasattr(prop, "num_quantiles_plus_one") else 0
+            return [float(q) for q in cfg.quantiles], offset
+
+        # TimesFM 3: model_quantiles (0-indexed)
+        if hasattr(prop, "model_quantiles") and prop.model_quantiles is not None:
+            return [float(q) for q in prop.model_quantiles], 0
+
+        # Chronos-2: chronos_config.quantiles (0-indexed)
+        chronos_cfg = getattr(prop, "chronos_config", None)
+        if chronos_cfg is not None and hasattr(chronos_cfg, "quantiles"):
+            return [float(q) for q in chronos_cfg.quantiles], 0
+
+        # PatchTST-FM: quantile_levels (0-indexed)
+        if hasattr(prop, "quantile_levels") and prop.quantile_levels is not None:
+            return [float(q) for q in prop.quantile_levels], 0
+
+        return None, 0
+
+    @staticmethod
+    def _is_quantile_likelihood_spec(
+        likelihood: Union[str, Dict[str, Any], Any],
+    ) -> bool:
+        """
+        Determine whether a likelihood specification resolves to
+        :class:`~darts.utils.likelihood_models.QuantileRegression`.
+
+        Parameters
+        ----------
+        likelihood : str, dict, or object
+            Likelihood identifier, specification dictionary, or instance.
+
+        Returns
+        -------
+        bool
+            ``True`` if ``likelihood`` is or resolves to a ``QuantileRegression`` subclass.
+        """
+        if likelihood is None:
+            return False
+        if isinstance(likelihood, QuantileRegression):
+            return True
+        name: Optional[str] = None
+        if isinstance(likelihood, str):
+            name = likelihood
+        elif isinstance(likelihood, dict):
+            name = (
+                likelihood.get("type")
+                or likelihood.get("name")
+                or likelihood.get("likelihood")
+            )
+        if not name:
+            return False
+        try:
+            cls = _find_likelihood_class(str(name))
+            return issubclass(cls, QuantileRegression)
+        except Exception:
+            return False
+
+    @staticmethod
+    def _match_quantile_indices(
+        requested: List[float],
+        available: List[float],
+        offset: int = 0,
+    ) -> List[int]:
+        """
+        Map requested quantile levels to indices in ``available`` with an optional
+        leading offset.
+
+        Parameters
+        ----------
+        requested : list of float
+            Quantile levels requested by the active likelihood.
+        available : list of float
+            Pretrained quantile levels supported by the foundation model.
+        offset : int, default 0
+            Leading index offset (e.g., ``1`` for TimesFM 2.5's unused mean slot).
+
+        Returns
+        -------
+        list of int
+            Indices corresponding to ``requested`` in the raw model output tensor.
+
+        Raises
+        ------
+        ValueError
+            If any requested quantile is not present in ``available``.
+        """
+        indices: List[int] = []
+        for q in requested:
+            matched_idx: Optional[int] = None
+            for i, avail_q in enumerate(available):
+                if math.isclose(float(q), float(avail_q), rel_tol=0.0, abs_tol=1e-6):
+                    matched_idx = i + offset
+                    break
+            if matched_idx is None:
+                raise ValueError(
+                    f"Requested quantile {q} is not in the model's pretrained "
+                    f"quantiles {available}."
+                )
+            indices.append(matched_idx)
+        return indices
+
+    def set_likelihood(
+        self,
+        likelihood: Union[str, Dict[str, Any], Any],
+        likelihood_args: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """
+        Override the active likelihood model and synchronize Darts foundation
+        model quantile selection (``user_quantile_indices``).
+
+        When ``self.propagator`` is a quantile-based Darts
+        :class:`~darts.models.forecasting.foundation_model.FoundationModel`
+        (such as ``TimesFM2p5Model``, ``TimesFM3Model``, ``Chronos2Model``, or
+        ``PatchTSTFMModel``) and a quantile likelihood is configured without
+        explicit ``quantiles``, defaults ``quantiles`` to the model's full set
+        of pretrained quantiles and updates ``self.propagator.user_quantile_indices``
+        so inference outputs match the likelihood's quantile dimension.
+
+        Parameters
+        ----------
+        likelihood : str, dict, object, or None
+            Likelihood name, configuration dict, instantiated likelihood object,
+            or ``None`` to revert to deterministic median forecasting.
+        likelihood_args : dict, optional
+            Arguments forwarded to
+            :func:`~surrogate_dynamics.likelihoods.resolver.likelihood_resolver`.
+        """
+        l_args = dict(likelihood_args or {})
+        pretrained_quantiles, q_offset = self._get_foundation_quantile_spec()
+
+        if (
+            pretrained_quantiles is not None
+            and self._is_quantile_likelihood_spec(likelihood)
+            and "quantiles" not in l_args
+            and not (isinstance(likelihood, dict) and "quantiles" in likelihood)
+        ):
+            l_args["quantiles"] = list(pretrained_quantiles)
+
+        super().set_likelihood(likelihood, l_args if l_args else None)
+
+        prop = getattr(self, "propagator", None)
+        if prop is not None:
+            if hasattr(prop, "likelihood"):
+                prop.likelihood = self.likelihood
+
+            if pretrained_quantiles is not None and hasattr(
+                prop, "user_quantile_indices"
+            ):
+                if isinstance(self.likelihood, QuantileRegression):
+                    user_quantiles = [float(q) for q in self.likelihood.quantiles]
+                    prop.user_quantile_indices = self._match_quantile_indices(
+                        user_quantiles, pretrained_quantiles, offset=q_offset
+                    )
+                elif self.likelihood is None:
+                    median_q = (
+                        [0.5]
+                        if any(
+                            math.isclose(q, 0.5, abs_tol=1e-6)
+                            for q in pretrained_quantiles
+                        )
+                        else [pretrained_quantiles[len(pretrained_quantiles) // 2]]
+                    )
+                    prop.user_quantile_indices = self._match_quantile_indices(
+                        median_q, pretrained_quantiles, offset=q_offset
+                    )
+
+        forecast_model = getattr(self, "forecast_model", None)
+        if forecast_model is not None:
+            if hasattr(forecast_model, "_likelihood"):
+                forecast_model._likelihood = self.likelihood
+            elif hasattr(forecast_model, "likelihood"):
+                try:
+                    forecast_model.likelihood = self.likelihood
+                except AttributeError:
+                    pass
 
     def _init_model(self) -> None:
         """
@@ -1313,7 +1512,18 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
         if isinstance(latent, torch.Tensor) and latent.ndim == 3:
             latent = latent.reshape(-1, latent.shape[-1])
 
-        super()._plot_test_batch(inp, latent, output, labels, meta, datamodule=dm)
+        plot_meta = meta
+        if (
+            self.normIn
+            and isinstance(meta, dict)
+            and isinstance(meta.get("future_target"), torch.Tensor)
+        ):
+            plot_meta = dict(meta)
+            plot_meta["future_target"] = self._denormalize_tensor(
+                meta["future_target"]
+            )
+
+        super()._plot_test_batch(inp, latent, output, labels, plot_meta, datamodule=dm)
 
     def _plot_test_finish(self) -> None:
         """

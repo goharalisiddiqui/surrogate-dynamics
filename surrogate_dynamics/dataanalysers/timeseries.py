@@ -1,11 +1,17 @@
 import math
+import os
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
+from collective_encoder.dataanalysers.simple import SimpleDataAnalyser
 from matplotlib import pyplot as plt
 from sklearn.decomposition import PCA
 
-from collective_encoder.dataanalysers.simple import SimpleDataAnalyser
+from surrogate_dynamics.topology_utils import (
+    deduplicate_symmetric_columns,
+    resolve_species_atomic_numbers,
+    resolve_species_topology_indices,
+)
 
 
 class TimeseriesDataAnalyser(SimpleDataAnalyser):
@@ -116,6 +122,22 @@ class TimeseriesDataAnalyser(SimpleDataAnalyser):
             data, n_sequences=int(self._traj_array.shape[0])
         )
         self._species_names_map = self._resolve_species_names(self._species_ids)
+        self._embedding_model = getattr(data, "embedding_model", None)
+
+        dict_slices = getattr(data, "dict_label_slices", None)
+        dict_total_w = int(getattr(data, "dict_label_total_width", 0) or 0)
+        if (
+            isinstance(dict_slices, dict)
+            and dict_slices
+            and dict_total_w > 0
+            and lbl_arr.size > 0
+            and lbl_arr.size % dict_total_w == 0
+        ):
+            lbl_2d = lbl_arr.reshape(-1, dict_total_w)
+            labelpoints_out: Union[np.ndarray, Dict[str, np.ndarray]] = {
+                k: lbl_2d[:, s:e] for k, (s, e) in dict_slices.items()
+            }
+            return datapoints_2d, labelpoints_out
 
         return datapoints_2d, lbl_arr
 
@@ -1113,3 +1135,180 @@ class TimeseriesDataAnalyser(SimpleDataAnalyser):
         fig.tight_layout()
         self.log_image(fig, f"scale_audit{suffix}")
         plt.close(fig)
+
+    # ------------------------------------------------------------------
+    # Per-Element Topological Histograms (plots_hist_cb with per_element=True)
+    # ------------------------------------------------------------------
+
+    def _resolve_hist_element_metadata(
+        self, var_key: str, is_angle_dihedral: bool
+    ) -> Tuple[Optional[List[List[int]]], Optional[List[int]], str]:
+        """Resolve atom tuples, atomic numbers, and prefix for a topological variable."""
+        key_l = str(var_key).lower()
+        if "bond" in key_l:
+            coord_key, prefix = "bonds", "Bond"
+        elif "dihedral" in key_l or "torsion" in key_l or is_angle_dihedral:
+            coord_key, prefix = "dihedrals", "Dihedral"
+        elif "angle" in key_l:
+            coord_key, prefix = "angles", "Angle"
+        else:
+            return None, None, str(var_key)
+
+        sids = getattr(self, "_species_ids", None)
+        uniq = np.unique(sids) if (sids is not None and len(sids) > 0) else np.array([])
+        sid = int(uniq[0]) if len(uniq) == 1 else None
+        emb = getattr(self, "_embedding_model", None)
+        topo = resolve_species_topology_indices(emb, species_id=sid)
+        z_list = resolve_species_atomic_numbers(emb, species_id=sid)
+        return topo.get(coord_key), z_list, prefix
+
+    def _render_per_element_histograms(
+        self,
+        spec: Dict[str, Any],
+        raw_arr: np.ndarray,
+        suffix: str = "",
+    ) -> None:
+        """Render per-element histograms as a multi-subplot grid and/or individual files."""
+        var_key = str(spec.get("x") or spec.get("label") or spec.get("variable") or "value")
+        is_dih = bool(spec.get("angles", False))
+        dedup = bool(spec.get("deduplicate_pairs", True))
+        bins = int(spec.get("bins", 60))
+        xlabel = str(spec.get("xlabel", var_key))
+        base_name = str(spec.get("name", f"hist_{var_key}"))
+        base_title = str(spec.get("title", f"Per-Element Distribution of {xlabel}"))
+        layout = str(spec.get("per_element_layout", "grid")).strip().lower()
+        ncols_req = max(1, int(spec.get("ncols", 4)))
+
+        atom_tuples, z_list, prefix = self._resolve_hist_element_metadata(var_key, is_dih)
+        clean_2d, _, elem_labels = deduplicate_symmetric_columns(
+            raw_arr,
+            atom_tuples=atom_tuples,
+            coord_prefix=prefix,
+            atomic_numbers=z_list,
+            deduplicate=dedup,
+        )
+        n_elems = clean_2d.shape[1]
+        if n_elems == 0:
+            self.log_warn(f"No finite elements available for per-element histogram '{base_name}'.")
+            return
+
+        def _draw_one(ax: plt.Axes, col_vals: np.ndarray, elem_title: str) -> None:
+            fv = col_vals[np.isfinite(col_vals)]
+            if fv.size == 0:
+                ax.set_title(f"{elem_title} (empty)", fontsize=9)
+                return
+            if is_dih:
+                fv = np.mod(fv + np.pi, 2.0 * np.pi) - np.pi
+                h_range: Optional[Tuple[float, float]] = (-np.pi, np.pi)
+            else:
+                h_range = None
+
+            ax.hist(
+                fv,
+                bins=bins,
+                range=h_range,
+                color="steelblue",
+                edgecolor="black",
+                linewidth=0.4,
+                alpha=0.75,
+                density=True,
+            )
+            if is_dih:
+                mean_val = float(np.arctan2(np.mean(np.sin(fv)), np.mean(np.cos(fv))))
+                r_bar = max(1e-12, float(np.hypot(np.mean(np.cos(fv)), np.mean(np.sin(fv)))))
+                std_val = float(np.sqrt(max(0.0, -2.0 * np.log(min(1.0, r_bar)))))
+                ax.set_xlim(-np.pi, np.pi)
+                ax.set_xticks([-np.pi, -np.pi / 2, 0.0, np.pi / 2, np.pi])
+                ax.set_xticklabels([r"$-\pi$", r"$-\pi/2$", "0", r"$\pi/2$", r"$\pi$"], fontsize=7.5)
+            else:
+                mean_val = float(np.mean(fv))
+                std_val = float(np.std(fv))
+
+            ax.axvline(mean_val, color="crimson", linestyle="--", linewidth=1.1)
+            ax.text(
+                0.97,
+                0.94,
+                f"μ={mean_val:.3g}\nσ={std_val:.3g}",
+                transform=ax.transAxes,
+                ha="right",
+                va="top",
+                fontsize=7.5,
+                bbox=dict(boxstyle="round,pad=0.25", facecolor="white", alpha=0.82),
+            )
+            ax.set_title(elem_title, fontsize=9)
+            ax.set_xlabel(xlabel, fontsize=8)
+            ax.set_ylabel("Density", fontsize=8)
+            ax.grid(True, linestyle="--", alpha=0.3)
+
+        if layout in ("grid", "both"):
+            ncols = min(ncols_req, n_elems)
+            nrows = int(math.ceil(n_elems / ncols))
+            fig, axes = plt.subplots(
+                nrows,
+                ncols,
+                figsize=(4.2 * ncols, max(3.2, 3.0 * nrows)),
+                squeeze=False,
+            )
+            axes_flat = axes.ravel()
+            for idx in range(n_elems):
+                _draw_one(axes_flat[idx], clean_2d[:, idx], elem_labels[idx])
+            for idx in range(n_elems, len(axes_flat)):
+                axes_flat[idx].axis("off")
+
+            title_label = getattr(self, "label", "")
+            full_title = (
+                f"{base_title} — Per Element (n={n_elems}, {title_label})"
+                if title_label
+                else f"{base_title} — Per Element (n={n_elems})"
+            )
+            fig.suptitle(full_title, fontsize=12)
+            fig.tight_layout()
+            self.log_image(fig, f"{base_name}_per_element{suffix}")
+            plt.close(fig)
+
+        if layout in ("files", "both"):
+            subpath = f"{base_name}_elements"
+            os.makedirs(os.path.join(self.outpath, subpath), exist_ok=True)
+            for idx in range(n_elems):
+                fig, ax = plt.subplots(figsize=(6.0, 4.2))
+                _draw_one(ax, clean_2d[:, idx], elem_labels[idx])
+                fig.tight_layout()
+                safe_lbl = (
+                    elem_labels[idx]
+                    .lower()
+                    .replace(" ", "_")
+                    .replace("(", "")
+                    .replace(")", "")
+                )
+                self.log_image(fig, f"{idx:02d}_{safe_lbl}{suffix}", subpath=subpath)
+                plt.close(fig)
+
+    def _plot_configured_histograms(self, vals: Dict[str, np.ndarray]) -> None:
+        """Render configured ``plots_hist_cb`` entries, supporting ``per_element=True``."""
+        all_specs = list(self.plots_hist_cb or [])
+        per_elem_specs = [s for s in all_specs if isinstance(s, dict) and s.get("per_element", False)]
+        pooled_specs = [
+            s
+            for s in all_specs
+            if not (isinstance(s, dict) and s.get("per_element", False))
+            or bool(s.get("plot_pooled", False))
+        ]
+
+        if pooled_specs or (self.plot_histograms and not all_specs):
+            orig = self.plots_hist_cb
+            try:
+                self.plots_hist_cb = pooled_specs
+                super()._plot_configured_histograms(vals)
+            finally:
+                self.plots_hist_cb = orig
+
+        suffix = f"_{self.label}" if getattr(self, "label", "") else ""
+        for spec in per_elem_specs:
+            var_key = spec.get("x") or spec.get("label") or spec.get("variable")
+            if not var_key or var_key not in vals:
+                self.log_warn(
+                    f"Per-element histogram variable '{var_key}' not found in selected values "
+                    f"{list(vals.keys())}. Skipping."
+                )
+                continue
+            self._render_per_element_histograms(spec, np.asarray(vals[var_key]), suffix=suffix)

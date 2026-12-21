@@ -1,7 +1,6 @@
 import numpy as np
 import pytest
 import torch
-
 from surrogate_dynamics.predictor import validate_plotters_for_prediction
 from surrogate_dynamics.propagators.base import AutoregressivePropagatorBase
 
@@ -41,6 +40,10 @@ class DummyAutoregressivePropagator(AutoregressivePropagatorBase):
 
     def _denormalize(self, x):
         return x
+
+    def forward(self, data):
+        out = self._rollout_step(data)
+        return out, data, {}
 
 
 @pytest.mark.unit
@@ -144,7 +147,6 @@ class DummyTimeseriesDataModule:
 @pytest.mark.unit
 def test_base_timeseries_datamodule_hierarchy():
     """Verify TimeseriesDataModule and AtomisticTrajectoryDataModule inherit from BaseTimeseriesDataModule."""
-    from collective_encoder.datamodules.coordinates import CoordinatesDataModule
     from surrogate_dynamics.datamodules import (
         AtomisticTrajectoryDataModule,
         BaseTimeseriesDataModule,
@@ -152,6 +154,8 @@ def test_base_timeseries_datamodule_hierarchy():
         TimeseriesDataModule,
         UnivariateTimeseriesDataModule,
     )
+
+    from collective_encoder.datamodules.coordinates import CoordinatesDataModule
 
     assert issubclass(TimeseriesDataModule, BaseTimeseriesDataModule)
     assert issubclass(UnivariateTimeseriesDataModule, BaseTimeseriesDataModule)
@@ -175,6 +179,12 @@ def test_validate_datamodule_lengths():
 
         def get_prediction_length(self):
             return self._pred
+
+        def _calculate_indices(self):
+            pass
+
+        def _create_datasets(self):
+            pass
 
     model = DummyAutoregressivePropagator(
         args={
@@ -250,5 +260,178 @@ def test_autoregressive_rollout_include_warmup():
     assert traj.shape == (3 + 5, 2)
     assert torch.allclose(traj[:3], torch.zeros(3, 2))
     assert chunks_collected[0] == (1, 3, 2)
+
+
+@pytest.mark.unit
+def test_darts_set_likelihood_updates_timesfm2p5_quantiles():
+    """Verify DartsForecastingModel.set_likelihood syncs TimesFM 2.5 user_quantile_indices (+1 offset)."""
+    from types import SimpleNamespace
+
+    from surrogate_dynamics.propagators.darts import DartsForecastingModel
+
+    quantiles_9 = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
+    mock_prop = SimpleNamespace(
+        config=SimpleNamespace(quantiles=quantiles_9),
+        num_quantiles_plus_one=10,
+        user_quantile_indices=[5],
+        likelihood=None,
+    )
+    class ReadOnlyLikelihoodForecastModel:
+        def __init__(self):
+            self._likelihood = None
+
+        @property
+        def likelihood(self):
+            return self._likelihood
+
+    model = DartsForecastingModel.__new__(DartsForecastingModel)
+    model.propagator = mock_prop
+    model.forecast_model = ReadOnlyLikelihoodForecastModel()
+    model.likelihood = None
+    model.likelihood_args = None
+
+    # 1. Default ModifiedQuantile without explicit quantiles uses all 9 pretrained quantiles
+    model.set_likelihood(
+        "ModifiedQuantile",
+        {"noise": {"type": "fixed_variance", "args": {"variance": 0.001, "use_median": True}}},
+    )
+    assert model.likelihood.quantiles == quantiles_9
+    assert mock_prop.user_quantile_indices == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    assert mock_prop.likelihood is model.likelihood
+
+    # Sampling from 9-quantile output succeeds without shape mismatch
+    raw = torch.zeros(1, 8, 4, 9)
+    sample = model._sample_next(raw)
+    assert sample.shape == (1, 8, 4)
+
+    # 2. Explicit quantile subset maps with +1 offset
+    model.set_likelihood("ModifiedQuantile", {"quantiles": [0.1, 0.5, 0.9]})
+    assert mock_prop.user_quantile_indices == [1, 5, 9]
+
+    # 3. Unsupported quantile raises ValueError
+    with pytest.raises(ValueError, match="not in the model's pretrained quantiles"):
+        model.set_likelihood("ModifiedQuantile", {"quantiles": [0.05, 0.5, 0.95]})
+
+    # 4. Resetting likelihood to None restores median index [5]
+    model.set_likelihood(None)
+    assert model.likelihood is None
+    assert mock_prop.user_quantile_indices == [5]
+
+
+@pytest.mark.unit
+def test_darts_set_likelihood_updates_timesfm3_quantiles():
+    """Verify DartsForecastingModel.set_likelihood syncs 0-indexed foundation models (e.g. TimesFM 3)."""
+    from types import SimpleNamespace
+
+    from surrogate_dynamics.propagators.darts import DartsForecastingModel
+
+    quantiles_9 = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
+    mock_prop = SimpleNamespace(
+        model_quantiles=quantiles_9,
+        user_quantile_indices=[4],
+        likelihood=None,
+    )
+    class ReadOnlyLikelihoodForecastModel:
+        def __init__(self):
+            self._likelihood = None
+
+        @property
+        def likelihood(self):
+            return self._likelihood
+
+    model = DartsForecastingModel.__new__(DartsForecastingModel)
+    model.propagator = mock_prop
+    model.forecast_model = ReadOnlyLikelihoodForecastModel()
+    model.likelihood = None
+    model.likelihood_args = None
+
+    model.set_likelihood("ModifiedQuantile", {"quantiles": [0.1, 0.5, 0.9]})
+    assert mock_prop.user_quantile_indices == [0, 4, 8]
+
+    model.set_likelihood(None)
+    assert mock_prop.user_quantile_indices == [4]
+
+
+@pytest.mark.unit
+def test_compute_per_dimension_variance_and_predictor_auto_resolve(tmp_path):
+    """Verify compute_per_dimension_variance modes, norm scaling, and predictor 'auto' resolution."""
+    from types import SimpleNamespace
+
+    from surrogate_dynamics.likelihoods.modified_quantile import (
+        ModifiedQuantileRegression,
+    )
+    from surrogate_dynamics.likelihoods.variance_stats import (
+        compute_per_dimension_variance,
+    )
+    from surrogate_dynamics.predictor import _prepare_likelihood_args_for_prediction
+
+    rng = np.random.default_rng(123)
+    # 10 windows x 20 timesteps x 4 dims with distinct per-dim step scales
+    scales = np.array([0.01, 0.05, 0.1, 0.2])
+    steps = rng.normal(0.0, scales, size=(10, 20, 4))
+    trajs = np.cumsum(steps, axis=1)
+
+    class MockDataset:
+        def __len__(self):
+            return len(trajs)
+
+        def get_data(self):
+            return (trajs, None)
+
+    mock_dm = SimpleNamespace(predict_data=MockDataset())
+
+    # 1. mode='diff' recovers per-dim 1-step innovation variance
+    mu_diff, var_diff = compute_per_dimension_variance(
+        mock_dm,
+        mode="diff",
+        save_path=str(tmp_path / "mu.npy"),
+        save_var_path=str(tmp_path / "var.npy"),
+    )
+    assert mu_diff.shape == (4,)
+    assert var_diff.shape == (4,)
+    assert np.all(np.diff(mu_diff) > 0)  # strictly increasing across dims
+    assert (tmp_path / "mu.npy").is_file()
+    assert (tmp_path / "var.npy").is_file()
+
+    # 2. mode='marginal' and 'window_mean'
+    mu_marg, _ = compute_per_dimension_variance(mock_dm, mode="marginal")
+    mu_win, _ = compute_per_dimension_variance(mock_dm, mode="window_mean")
+    assert mu_marg.shape == (4,)
+    assert mu_win.shape == (4,)
+    assert np.all(mu_marg > mu_diff)
+
+    # 3. norm_range scaling divides variance by Range^2
+    norm_r = np.array([2.0, 2.0, 2.0, 2.0])
+    mu_normed, _ = compute_per_dimension_variance(
+        mock_dm, mode="diff", norm_range=norm_r
+    )
+    assert np.allclose(mu_normed, mu_diff / 4.0, rtol=1e-5)
+
+    # 4. Predictor auto-resolution populates mu_data_file and works with ModifiedQuantile
+    mock_model = SimpleNamespace(normIn=False)
+    resolved_args = _prepare_likelihood_args_for_prediction(
+        {
+            "noise": {
+                "type": "variance_by_dimension_mean",
+                "args": {
+                    "mu_data_file": "auto",
+                    "variance_mode": "diff",
+                    "scale_factor": 0.25,
+                    "use_median": True,
+                },
+            }
+        },
+        dm=mock_dm,
+        model=mock_model,
+        run_dir=str(tmp_path / "pred_run"),
+    )
+    saved_mu_file = resolved_args["noise"]["args"]["mu_data_file"]
+    assert saved_mu_file.endswith("dim_variance_mu.npy")
+    assert np.load(saved_mu_file).shape == (4,)
+
+    qr = ModifiedQuantileRegression(quantiles=[0.1, 0.5, 0.9], args=resolved_args)
+    out = qr.sample(torch.zeros(1, 8, 4, 3))
+    assert out.shape == (1, 8, 4)
+
 
 

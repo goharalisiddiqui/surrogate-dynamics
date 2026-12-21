@@ -178,6 +178,11 @@ class DartsTimeseriesDataset(Dataset, BaseDataset):
         self.samples: List[Dict[str, torch.Tensor]] = [
             self._build_sample_dict(i) for i in range(len(self._target_ts_list))
         ]
+        self.static_covariates_dim: int = (
+            int(self.samples[0]["static_covariates"].numel())
+            if len(self.samples) > 0 and "static_covariates" in self.samples[0]
+            else 0
+        )
 
     # ------------------------------------------------------------------
     # Internal Helpers: Darts TimeSeries Construction & Transforms
@@ -583,13 +588,14 @@ class DartsTimeseriesDataset(Dataset, BaseDataset):
 
     def get_feature_dims(self) -> Dict[str, int]:
         """
-        Return a dictionary with ``target_dim``, ``feat_dynamic_real_dim``, and
-        ``past_feat_dynamic_real_dim``.
+        Return a dictionary with ``target_dim``, ``feat_dynamic_real_dim``,
+        ``past_feat_dynamic_real_dim``, and ``static_covariates_dim``.
         """
         return {
             "target_dim": self.target_dim,
             "feat_dynamic_real_dim": self.feat_dynamic_real_dim,
             "past_feat_dynamic_real_dim": self.past_feat_dynamic_real_dim,
+            "static_covariates_dim": int(getattr(self, "static_covariates_dim", 0)),
         }
 
     # ------------------------------------------------------------------

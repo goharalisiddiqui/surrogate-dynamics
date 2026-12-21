@@ -78,6 +78,8 @@ class AtomisticDarts(DartsTimeseriesDataset):
         "chunk_length": None,
         "model_type": None,
         "network_type": None,
+        "species_covariate_encoding": "scalar",
+        "num_species": None,
     }
 
     def __init_subclass__(cls, **kwargs):
@@ -150,6 +152,8 @@ class AtomisticDarts(DartsTimeseriesDataset):
         **kwargs,
     ):
         BaseDataset.__init__(self, args=args, **kwargs)
+        self.dict_label_slices: Dict[str, Tuple[int, int]] = {}
+        self.dict_label_total_width: int = 0
 
         if labels is None:
             labels = []
@@ -195,10 +199,7 @@ class AtomisticDarts(DartsTimeseriesDataset):
 
         parent_args = dict(self.args)
         if species_ids and any(sid is not None for sid in species_ids):
-            sid_col = np.array(
-                [[float(sid if sid is not None else 0)] for sid in species_ids],
-                dtype=np.float32,
-            )
+            sid_col = self._encode_species_static_covariates(species_ids)
             if self.static_covariates is None:
                 self.static_covariates = sid_col
             else:
@@ -219,6 +220,60 @@ class AtomisticDarts(DartsTimeseriesDataset):
             for idx, sid in enumerate(species_ids):
                 if sid is not None and idx < len(self.samples):
                     self.samples[idx]["species_id"] = torch.tensor(int(sid), dtype=torch.long)
+
+    def _encode_species_static_covariates(
+        self, species_ids: Sequence[Optional[int]]
+    ) -> np.ndarray:
+        """Encode per-sequence species IDs as scalar or one-hot static covariates.
+
+        Parameters
+        ----------
+        species_ids : sequence of int or None
+            Per-sequence integer species identifiers.
+
+        Returns
+        -------
+        numpy.ndarray
+            2-D ``float32`` array of shape ``(n_sequences, 1)`` for ``"scalar"``
+            encoding or ``(n_sequences, num_species)`` for ``"onehot"`` encoding.
+
+        Raises
+        ------
+        ValueError
+            If ``species_covariate_encoding`` is unsupported or a species ID falls
+            outside ``[0, num_species)``.
+        """
+        encoding = str(self.species_covariate_encoding or "scalar").strip().lower()
+        int_sids = [int(sid if sid is not None else 0) for sid in species_ids]
+
+        if encoding == "scalar":
+            return np.array([[float(sid)] for sid in int_sids], dtype=np.float32)
+
+        if encoding in ("onehot", "one_hot", "one-hot"):
+            width = (
+                int(self.num_species)
+                if self.num_species is not None
+                else (max(int_sids) + 1 if int_sids else 1)
+            )
+            if width <= 0:
+                self.raise_error(
+                    f"num_species must be positive for one-hot encoding, got {width}."
+                )
+            invalid = [sid for sid in int_sids if sid < 0 or sid >= width]
+            if invalid:
+                self.raise_error(
+                    f"Species ID(s) {sorted(set(invalid))} out of range for "
+                    f"one-hot encoding with num_species={width}."
+                )
+            onehot = np.zeros((len(int_sids), width), dtype=np.float32)
+            if int_sids:
+                onehot[np.arange(len(int_sids)), int_sids] = 1.0
+            return onehot
+
+        self.raise_error(
+            f"Unsupported species_covariate_encoding='{self.species_covariate_encoding}'. "
+            "Expected 'scalar' or 'onehot'."
+        )
 
     # ------------------------------------------------------------------
     # Internal Helpers: Feature Dataset & Embedding Layer
@@ -494,7 +549,9 @@ class AtomisticDarts(DartsTimeseriesDataset):
                 labels = []
             else:
                 cols = []
-                for v in labels.values():
+                col_offset = 0
+                slices: Dict[str, Tuple[int, int]] = {}
+                for k, v in labels.items():
                     arr = (
                         v.detach().cpu().numpy()
                         if isinstance(v, torch.Tensor)
@@ -504,7 +561,12 @@ class AtomisticDarts(DartsTimeseriesDataset):
                         arr = arr.reshape(-1, 1)
                     elif arr.ndim > 2:
                         arr = arr.reshape(arr.shape[0], -1)
+                    width = int(arr.shape[1])
+                    slices[str(k)] = (col_offset, col_offset + width)
+                    col_offset += width
                     cols.append(arr.astype(np.float32))
+                self.dict_label_slices = slices
+                self.dict_label_total_width = col_offset
                 labels = np.concatenate(cols, axis=1) if len(cols) > 1 else cols[0]
 
         if labels is None or len(labels) == 0:

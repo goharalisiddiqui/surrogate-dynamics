@@ -38,6 +38,14 @@ _BUILTINS = {
         "surrogate_dynamics.testplotters.md_energy",
         "InternalEnergyPlotter",
     ),
+    "GEOMETRY_DISTRIBUTION": (
+        "surrogate_dynamics.testplotters.geometry_distribution",
+        "GeometryDistributionPlotter",
+    ),
+    "DISTRIBUTION_COMPARISON": (
+        "surrogate_dynamics.testplotters.geometry_distribution",
+        "GeometryDistributionPlotter",
+    ),
 }
 
 for _name, (_source, _attr) in _BUILTINS.items():

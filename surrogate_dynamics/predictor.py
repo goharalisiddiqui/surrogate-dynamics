@@ -5,14 +5,16 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import numpy as np
 import torch
 import yaml
+from gslibs.utils.common import recursive_update
 
 import collective_encoder.ce_run_base as crb
 from collective_encoder.common.registry import get_module
 from collective_encoder.models.neural_nets.base import CENetBase
-from gslibs.utils.common import recursive_update
 from surrogate_dynamics import CONFIG_PATH as SD_CONFIG_PATH
 from surrogate_dynamics.likelihoods.resolver import likelihood_resolver
-from surrogate_dynamics.propagators.base import AutoregressivePropagatorBase
+from surrogate_dynamics.likelihoods.variance_stats import (
+    compute_per_dimension_variance,
+)
 
 _SETTINGS = {
     "module": "predictor",
@@ -136,6 +138,113 @@ def prepare_prediction_config(
     return config, metargs
 
 
+def _prepare_likelihood_args_for_prediction(
+    likelihood_args: Optional[Dict[str, Any]],
+    dm: Any,
+    model: CENetBase,
+    run_dir: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Resolve automatic per-dimension variance statistics in ``likelihood_args``
+    before configuring the model's likelihood for prediction.
+
+    When ``noise.type`` is ``"variance_by_dimension_mean"`` or
+    ``"variance_by_dimension_sample"`` and ``mu_data_file`` (or ``var_data_file``)
+    is omitted or set to ``"auto"``, computes per-dimension variance directly from
+    ``dm`` via :func:`compute_per_dimension_variance`, saves the resulting ``.npy``
+    array(s) into ``run_dir`` (or a temporary file if ``run_dir`` is unset), and
+    populates the file path(s) in the returned copy of ``likelihood_args``.
+
+    Parameters
+    ----------
+    likelihood_args : dict, optional
+        Raw ``likelihood_args`` dictionary from the prediction config.
+    dm : BaseDataModule
+        Loaded DataModule used to compute per-dimension variance when requested.
+    model : CENetBase
+        Loaded forecasting model (inspected for ``normIn`` / ``Range`` scaling).
+    run_dir : str, optional
+        Run output directory where computed ``.npy`` files are persisted.
+
+    Returns
+    -------
+    dict
+        Deep-copied and resolved ``likelihood_args`` dictionary.
+    """
+    if not isinstance(likelihood_args, dict):
+        return {}
+
+    resolved = dict(likelihood_args)
+    noise_cfg = resolved.get("noise")
+    if not isinstance(noise_cfg, dict):
+        return resolved
+
+    noise_type = noise_cfg.get("type")
+    if noise_type not in (
+        "variance_by_dimension_mean",
+        "variance_by_dimension_sample",
+    ):
+        return resolved
+
+    noise_args = dict(noise_cfg.get("args") or {})
+    mu_file = noise_args.get("mu_data_file")
+    var_file = noise_args.get("var_data_file")
+
+    needs_mu = mu_file is None or str(mu_file).strip().lower() == "auto"
+    needs_var = (
+        noise_type == "variance_by_dimension_sample"
+        and (var_file is None or str(var_file).strip().lower() == "auto")
+    )
+
+    if not (needs_mu or needs_var):
+        return resolved
+
+    if dm is None:
+        raise ValueError(
+            f"Noise type '{noise_type}' requested automatic variance computation "
+            "(mu_data_file='auto' or omitted), but no DataModule was provided."
+        )
+
+    variance_mode = noise_args.get("variance_mode", "diff")
+    variance_split = noise_args.get("split", "auto")
+
+    norm_range = None
+    if getattr(model, "normIn", False) and hasattr(model, "Range"):
+        norm_range = model.Range.detach().cpu().numpy()
+
+    out_dir = run_dir if run_dir else os.getcwd()
+    os.makedirs(out_dir, exist_ok=True)
+    mu_save_path = os.path.join(out_dir, "dim_variance_mu.npy") if needs_mu else None
+    var_save_path = (
+        os.path.join(out_dir, "dim_variance_var.npy") if needs_var else None
+    )
+
+    mu_var, _ = compute_per_dimension_variance(
+        dm,
+        mode=variance_mode,
+        split=variance_split,
+        norm_range=norm_range,
+        save_path=mu_save_path,
+        save_var_path=var_save_path,
+    )
+
+    if needs_mu:
+        noise_args["mu_data_file"] = mu_save_path
+    if needs_var:
+        noise_args["var_data_file"] = var_save_path
+
+    print(
+        f"[Predictor] Computed per-dimension variance (mode='{variance_mode}', "
+        f"dim={mu_var.shape[0]}, mean={mu_var.mean():.6f}, "
+        f"min={mu_var.min():.6f}, max={mu_var.max():.6f}) -> {mu_save_path}"
+    )
+
+    resolved_noise = dict(noise_cfg)
+    resolved_noise["args"] = noise_args
+    resolved["noise"] = resolved_noise
+    return resolved
+
+
 def load_model_for_prediction(
     config: Dict[str, Any], metargs: Dict[str, Any], dm: Any
 ) -> CENetBase:
@@ -238,7 +347,12 @@ def load_model_for_prediction(
     # Apply likelihood override if specified in config
     if config.get("likelihood") is not None:
         override_likelihood = config["likelihood"]
-        override_likelihood_args = config.get("likelihood_args", {})
+        override_likelihood_args = _prepare_likelihood_args_for_prediction(
+            config.get("likelihood_args", {}),
+            dm=dm,
+            model=model,
+            run_dir=(metargs or {}).get("run_dir"),
+        )
         if hasattr(model, "set_likelihood"):
             model.set_likelihood(override_likelihood, override_likelihood_args)
         else:
@@ -252,6 +366,137 @@ def load_model_for_prediction(
 
     model.eval()
     return model
+
+
+def extract_warmup_context_from_datamodule(
+    dm: Any, context_length: int
+) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[int]]:
+    """
+    Extract the initial warmup window, optional static covariates, and optional
+    species ID from the first non-empty split of ``dm``.
+
+    Prioritizes ``predict_data`` (the standard split for prediction datamodules)
+    before falling back to ``test_data``, ``val_data``, and ``train_data``.
+
+    Parameters
+    ----------
+    dm : BaseDataModule
+        DataModule instance.
+    context_length : int
+        Number of context frames required by the model.
+
+    Returns
+    -------
+    tuple of (torch.Tensor, torch.Tensor or None, int or None)
+        - ``warmup``: Context tensor of shape ``(1, context_length, target_dim)``.
+        - ``static_cov``: Static covariate tensor of shape ``(1, static_dim)`` or ``None``.
+        - ``species_id``: Integer species identifier or ``None``.
+
+    Raises
+    ------
+    ValueError
+        If no non-empty split exists, the batch format is unsupported, or the
+        extracted window has fewer than ``context_length`` timesteps.
+    """
+    if hasattr(dm, "setup"):
+        for stage in ("predict", "test"):
+            try:
+                dm.setup(stage=stage)
+                break
+            except Exception:
+                continue
+
+    first_batch = None
+    candidates = (
+        ("predict_data", "predict_dataloader"),
+        ("test_data", "test_dataloader"),
+        ("val_data", "val_dataloader"),
+        ("train_data", "train_dataloader"),
+    )
+    for data_attr, loader_attr in candidates:
+        if not hasattr(dm, loader_attr):
+            continue
+        ds_obj = getattr(dm, data_attr, None)
+        if ds_obj is not None:
+            try:
+                if len(ds_obj) == 0:
+                    continue
+            except TypeError:
+                pass
+        try:
+            dl = getattr(dm, loader_attr)()
+            if dl is None:
+                continue
+            first_batch = next(iter(dl))
+            break
+        except (StopIteration, Exception):
+            continue
+
+    if first_batch is None:
+        raise ValueError(
+            "DataModule has no non-empty split (predict/test/val/train) "
+            "available for warmup extraction."
+        )
+
+    sample_dict: Optional[Dict[str, Any]] = None
+    if isinstance(first_batch, dict) and "past_target" in first_batch:
+        sample_dict = first_batch
+        past = first_batch["past_target"]
+    elif isinstance(first_batch, torch.Tensor):
+        past = first_batch
+    elif isinstance(first_batch, (list, tuple)):
+        item0 = first_batch[0]
+        if isinstance(item0, dict) and "past_target" in item0:
+            sample_dict = item0
+            past = item0["past_target"]
+        else:
+            past = item0
+    else:
+        raise ValueError(
+            f"Unsupported batch format from DataModule: {type(first_batch)}"
+        )
+
+    if past.ndim == 2:
+        past = past.unsqueeze(0)
+
+    if past.shape[1] < context_length:
+        raise ValueError(
+            f"DataModule first batch has {past.shape[1]} timesteps, but model requires "
+            f"context_length={context_length} timesteps for warmup."
+        )
+
+    warmup = past[0:1, :context_length, :]
+
+    static_cov: Optional[torch.Tensor] = None
+    species_id: Optional[int] = None
+    if sample_dict is not None:
+        raw_sc = sample_dict.get("static_covariates")
+        if raw_sc is not None:
+            sc_t = (
+                raw_sc
+                if isinstance(raw_sc, torch.Tensor)
+                else torch.as_tensor(raw_sc)
+            )
+            static_cov = sc_t[0:1] if sc_t.ndim >= 2 else sc_t.unsqueeze(0)
+
+        raw_sid = sample_dict.get("species_id")
+        if raw_sid is not None:
+            if isinstance(raw_sid, torch.Tensor):
+                species_id = int(raw_sid.reshape(-1)[0].item())
+            elif isinstance(raw_sid, (list, tuple, np.ndarray)):
+                species_id = int(np.asarray(raw_sid).reshape(-1)[0])
+            else:
+                species_id = int(raw_sid)
+
+    if species_id is None and hasattr(dm, "get_species_ids"):
+        try:
+            dm_sids = dm.get_species_ids()
+            if len(dm_sids) == 1:
+                species_id = int(dm_sids[0])
+        except Exception:
+            pass
+
+    return warmup, static_cov, species_id
 
 
 def extract_warmup_from_datamodule(dm: Any, context_length: int) -> torch.Tensor:
@@ -270,42 +515,7 @@ def extract_warmup_from_datamodule(dm: Any, context_length: int) -> torch.Tensor
     torch.Tensor
         Warmup context tensor of shape ``(1, context_length, target_dim)``.
     """
-    dm.setup(stage="test")
-    dataloader = None
-    if hasattr(dm, "test_dataloader"):
-        try:
-            dataloader = dm.test_dataloader()
-        except Exception:
-            dataloader = None
-    if dataloader is None and hasattr(dm, "predict_dataloader"):
-        dataloader = dm.predict_dataloader()
-    if dataloader is None and hasattr(dm, "val_dataloader"):
-        dataloader = dm.val_dataloader()
-    if dataloader is None:
-        dataloader = dm.train_dataloader()
-
-    first_batch = next(iter(dataloader))
-    if isinstance(first_batch, dict) and "past_target" in first_batch:
-        past = first_batch["past_target"]
-    elif isinstance(first_batch, torch.Tensor):
-        past = first_batch
-    elif isinstance(first_batch, (list, tuple)):
-        past = first_batch[0]
-        if isinstance(past, dict) and "past_target" in past:
-            past = past["past_target"]
-    else:
-        raise ValueError(f"Unsupported batch format from DataModule: {type(first_batch)}")
-
-    if past.ndim == 2:
-        past = past.unsqueeze(0)
-
-    if past.shape[1] < context_length:
-        raise ValueError(
-            f"DataModule first batch has {past.shape[1]} timesteps, but model requires "
-            f"context_length={context_length} timesteps for warmup."
-        )
-
-    warmup = past[0:1, :context_length, :]
+    warmup, _, _ = extract_warmup_context_from_datamodule(dm, context_length)
     return warmup
 
 
@@ -338,8 +548,10 @@ def predict() -> None:
         else getattr(model, "context_length", getattr(model, "input_chunk_length", 10))
     )
 
-    # Extract initial warmup context window
-    warmup = extract_warmup_from_datamodule(dm, context_length)
+    # Extract initial warmup context window, optional static covariates, and species ID
+    warmup, static_cov, species_id = extract_warmup_context_from_datamodule(
+        dm, context_length
+    )
 
     # Attach test plotters
     test_plotters = config.get("test_plotters", [])
@@ -358,22 +570,32 @@ def predict() -> None:
     # Streaming callback to feed chunks to test plotters
     def on_chunk_callback(chunk: torch.Tensor) -> None:
         chunk_2d = chunk.view(-1, chunk.shape[-1])
+        chunk_meta: Dict[str, Any] = {}
+        if species_id is not None:
+            chunk_meta["species_id"] = torch.full(
+                (chunk_2d.shape[0],), species_id, dtype=torch.long
+            )
         model._plot_test_batch(
             inp=chunk_2d,
             latent=chunk_2d,
             output=chunk_2d,
             labels={},
-            meta={},
+            meta=chunk_meta,
             datamodule=dm,
         )
 
     # Execute long trajectory rollout
+    rollout_kwargs: Dict[str, Any] = {}
+    if static_cov is not None:
+        rollout_kwargs["static_cov"] = static_cov
+
     if hasattr(model, "rollout"):
         trajectory = model.rollout(
             warmup=warmup,
             n_steps=predict_steps,
             on_chunk=on_chunk_callback,
             include_warmup=include_warmup,
+            **rollout_kwargs,
         )
     else:
         raise TypeError(

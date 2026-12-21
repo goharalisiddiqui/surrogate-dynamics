@@ -24,15 +24,33 @@ class TimeseriesSimplePlotter(SimplePlotter):
     args : dict, optional
         Configuration dictionary for the test plotter.
         Required keys:
-        - ``embedding_model`` (torch.nn.Module or str or pathlib.Path): Trained
-          encoder-decoder model or run directory path used to decode latent
-          predictions back into physical coordinates. Automatically injected from
-          the datamodule during testing when not explicitly provided in YAML.
-        Optional keys (in addition to :class:`SimplePlotter`):
-        - ``decode_selection`` (dict, optional): Selection dictionary applied to
-          decoded predictions (alias for ``pred_selection``).
+        - ``embedding_model`` (torch.nn.Module or str or pathlib.Path, optional):
+          Default trained encoder-decoder model or run directory path used to decode
+          latent vectors back into physical coordinates. When omitted, it is
+          resolved from ``datamodule`` if provided. Can also be overridden per
+          entry inside ``decoded_values``.
+        - ``decoded_values`` (list of dict, optional): List of decoding block
+          specifications. Each block supports:
+          - ``source_dict`` (str): Source container name (``"pred"``, ``"meta"``,
+            ``"latent"``, ``"labels"``, or ``"data"``).
+          - ``source_key`` (str, optional): Key inside ``source_dict`` when it is a
+            dictionary (e.g., ``"future_target"`` for ``meta``). Omit or set to
+            ``None`` when ``source_dict`` is already an array/tensor (e.g., ``pred``).
+          - ``selection`` (dict): Selection mapping applied to the decoded output
+            via :meth:`BasePlotter._parse_selection`.
+          - ``embedding_model`` (torch.nn.Module or str or pathlib.Path, optional):
+            Optional per-block embedding model overriding the plotter default. If
+            neither the block nor the plotter/``datamodule`` provides one, a
+            ``ValueError`` is raised.
+          - ``decode_batch_size`` (int, optional): Per-block chunk size overriding
+            ``self.decode_batch_size``.
+        - ``decode_selection`` (dict, optional): Legacy selection dictionary applied
+          to decoded ``pred`` (alias for ``pred_selection``).
+        - ``decode_batch_size`` (int, optional): Default maximum number of frames
+          decoded per call to ``embedding_model``. Defaults to ``512``.
         - ``datamodule`` (BaseDataModule, optional): Active datamodule instance
-          injected during testing for compatibility validation and topology access.
+          injected during testing for compatibility validation, topology access,
+          and fallback ``embedding_model`` resolution.
     kwargs : dict
         Additional keyword arguments forwarded to
         :class:`~collective_encoder.common.module.CEModule`.
@@ -41,13 +59,18 @@ class TimeseriesSimplePlotter(SimplePlotter):
     _IDENTIFIER = "SIMPLE"
     _COMPATIBLE_DATAMODULES: List[str] = []
     _COMPATIBLE_EMBEDDINGS: List[str] = []
-    _REQUIRED_ARGS = SimplePlotter._REQUIRED_ARGS + ["embedding_model"]
+    _REQUIRED_ARGS = SimplePlotter._REQUIRED_ARGS.copy()
     _OPTIONAL_ARGS = SimplePlotter._OPTIONAL_ARGS.copy()
     _OPTIONAL_ARGS.update({
+        "embedding_model": None,
+        "decoded_values": None,
         "decode_selection": None,
+        "decode_batch_size": 512,
         "datamodule": None,
         "plots_species_cb": None,
     })
+
+    _VALID_DECODE_SOURCES = ("pred", "meta", "latent", "labels", "data")
 
     def __init__(self, args: Optional[Dict[str, Any]] = None, **kwargs) -> None:
         """
@@ -63,21 +86,103 @@ class TimeseriesSimplePlotter(SimplePlotter):
             Runtime keyword arguments forwarded to ``SimplePlotter``.
         """
         super().__init__(args=args, **kwargs)
-        if self.embedding_model is None and self.datamodule is not None:
-            ds = (
-                self.datamodule.get_any_dataset()
-                if hasattr(self.datamodule, "get_any_dataset")
-                else None
-            )
-            if ds is not None:
-                self.embedding_model = (
-                    getattr(ds, "embedding_model", None)
-                    or getattr(ds, "embedding_layer", None)
-                )
-        self.embedding_model, _ = load_embedding_layer(self, self.embedding_model)
+        self._decoded_embedding_cache: Dict[Any, Any] = {}
+
+        raw_emb = (
+            self.embedding_model
+            if self.embedding_model is not None
+            else self._get_embedding_from_datamodule()
+        )
+        if raw_emb is not None:
+            self.embedding_model = self._load_cached_embedding(raw_emb)
+        else:
+            self.embedding_model = None
+
         self.check_module_compatibility()
         if self.decode_selection is not None and self.pred_selection is None:
             self.pred_selection = self.decode_selection
+
+        self._resolved_decoded_blocks: List[Dict[str, Any]] = []
+        if self.decoded_values is not None:
+            self._resolved_decoded_blocks = self._validate_and_resolve_decoded_values(
+                self.decoded_values
+            )
+
+    def _get_embedding_from_datamodule(self) -> Any:
+        """Extract ``embedding_model`` or ``embedding_layer`` from ``self.datamodule`` if present."""
+        if self.datamodule is None:
+            return None
+        ds = (
+            self.datamodule.get_any_dataset()
+            if hasattr(self.datamodule, "get_any_dataset")
+            else None
+        )
+        if ds is None:
+            return None
+        return getattr(ds, "embedding_model", None) or getattr(
+            ds, "embedding_layer", None
+        )
+
+    def _load_cached_embedding(self, spec: Any) -> Any:
+        """Load and cache an embedding model specification so duplicate paths load once."""
+        cache_key = ("path", str(spec)) if isinstance(spec, str) else ("id", id(spec))
+        if cache_key not in self._decoded_embedding_cache:
+            loaded, _ = load_embedding_layer(self, spec)
+            self._decoded_embedding_cache[cache_key] = loaded
+        return self._decoded_embedding_cache[cache_key]
+
+    def _validate_and_resolve_decoded_values(
+        self, blocks: Any
+    ) -> List[Dict[str, Any]]:
+        """Validate ``decoded_values`` config entries and resolve each block's embedding model."""
+        if not isinstance(blocks, list):
+            self.raise_error(
+                f"'decoded_values' must be a list of decoding block dicts, got {type(blocks).__name__}."
+            )
+        resolved: List[Dict[str, Any]] = []
+        for idx, block in enumerate(blocks):
+            if not isinstance(block, dict):
+                self.raise_error(
+                    f"Each entry in 'decoded_values' must be a dict; entry {idx} is {type(block).__name__}."
+                )
+            source_dict = block.get("source_dict")
+            if source_dict not in self._VALID_DECODE_SOURCES:
+                self.raise_error(
+                    f"decoded_values[{idx}]['source_dict'] must be one of "
+                    f"{self._VALID_DECODE_SOURCES}, got {source_dict!r}."
+                )
+            selection = block.get("selection")
+            if not isinstance(selection, dict) or len(selection) == 0:
+                self.raise_error(
+                    f"decoded_values[{idx}] must define a non-empty 'selection' dict."
+                )
+            block_emb_spec = block.get("embedding_model")
+            if block_emb_spec is not None:
+                emb_model = self._load_cached_embedding(block_emb_spec)
+            elif self.embedding_model is not None:
+                emb_model = self.embedding_model
+            else:
+                self.raise_error(
+                    f"decoded_values[{idx}] has no 'embedding_model', and no default "
+                    "'embedding_model' or 'datamodule' with an embedding layer was provided."
+                )
+            resolved.append({
+                "source_dict": source_dict,
+                "source_key": block.get("source_key"),
+                "selection": selection,
+                "embedding_model": emb_model,
+                "decode_batch_size": block.get(
+                    "decode_batch_size", self.decode_batch_size
+                ),
+            })
+        return resolved
+
+    def collection_list(self) -> List[str]:
+        cols = list(super().collection_list())
+        for block in getattr(self, "_resolved_decoded_blocks", []):
+            if block["source_dict"] == "data" and "data" not in cols:
+                cols.append("data")
+        return cols
 
     @classmethod
     def get_compatible_datamodules(cls) -> List[str]:
@@ -255,26 +360,34 @@ class TimeseriesSimplePlotter(SimplePlotter):
         self,
         pred: Any,
         species_ids: Optional[np.ndarray] = None,
+        embedding_model: Optional[Any] = None,
+        batch_size: Optional[int] = None,
     ) -> Union[np.ndarray, Dict[str, np.ndarray], None]:
         """
-        Decode accumulated latent predictions using ``self.embedding_model``.
+        Decode accumulated latent vectors using an embedding model in mini-batches.
 
         Parameters
         ----------
         pred : numpy.ndarray or torch.Tensor or None
-            Accumulated latent predictions of shape ``(n_samples, latent_dim)``.
+            Accumulated latent array of shape ``(n_samples, ..., latent_dim)``.
         species_ids : numpy.ndarray, optional
             Optional per-sample or per-sequence species IDs forwarded to multi-species
             decoders that accept ``species_id``.
+        embedding_model : torch.nn.Module, optional
+            Decoder module to use. Defaults to ``self.embedding_model``.
+        batch_size : int, optional
+            Maximum number of frames decoded per forward call. Defaults to
+            ``self.decode_batch_size``.
 
         Returns
         -------
         numpy.ndarray or dict of str to numpy.ndarray or None
-            Decoded predictions converted to NumPy arrays (either a 2-D array or a
+            Decoded outputs converted to NumPy arrays (either a 2-D array or a
             dictionary of arrays such as ``{'bond_dist': ..., 'angle': ...,
             'dihedral_cos': ..., 'dihedral_sin': ...}``).
         """
-        if pred is None or self.embedding_model is None:
+        model = self.embedding_model if embedding_model is None else embedding_model
+        if pred is None or model is None:
             return pred
 
         if isinstance(pred, np.ndarray) and pred.dtype == object:
@@ -282,9 +395,9 @@ class TimeseriesSimplePlotter(SimplePlotter):
 
         import inspect
 
-        model_dtype = get_model_dtype(self.embedding_model)
+        model_dtype = get_model_dtype(model)
         try:
-            device = next(self.embedding_model.parameters()).device
+            device = next(model.parameters()).device
         except StopIteration:
             device = torch.device("cpu")
 
@@ -298,21 +411,97 @@ class TimeseriesSimplePlotter(SimplePlotter):
             if len(aligned_sids) == pred_tensor.shape[0]:
                 sid_tensor = torch.as_tensor(aligned_sids, dtype=torch.long, device=device)
 
-        with torch.no_grad():
-            if hasattr(self.embedding_model, "get_decoded"):
-                sig = inspect.signature(self.embedding_model.get_decoded)
-                if sid_tensor is not None and "species_id" in sig.parameters:
-                    decoded = self.embedding_model.get_decoded(
-                        pred_tensor, species_id=sid_tensor
-                    )
-                else:
-                    decoded = self.embedding_model.get_decoded(pred_tensor)
-            else:
-                decoded = self.embedding_model(pred_tensor)
+        accepts_species = False
+        has_get_decoded = hasattr(model, "get_decoded")
+        if has_get_decoded:
+            sig = inspect.signature(model.get_decoded)
+            accepts_species = sid_tensor is not None and "species_id" in sig.parameters
 
-        if isinstance(decoded, dict):
-            return {k: self._convert_data(v) for k, v in decoded.items()}
-        return self._convert_data(decoded)
+        n_frames = int(pred_tensor.shape[0])
+        chunk_size = max(1, int(batch_size or self.decode_batch_size or n_frames or 1))
+        decoded_chunks: List[Any] = []
+        with torch.no_grad():
+            for start in range(0, n_frames, chunk_size):
+                end = min(start + chunk_size, n_frames)
+                z_chunk = pred_tensor[start:end]
+                if has_get_decoded:
+                    if accepts_species:
+                        chunk_out = model.get_decoded(
+                            z_chunk, species_id=sid_tensor[start:end]
+                        )
+                    else:
+                        chunk_out = model.get_decoded(z_chunk)
+                else:
+                    chunk_out = model(z_chunk)
+                decoded_chunks.append(chunk_out)
+
+        if not decoded_chunks:
+            return None
+        if isinstance(decoded_chunks[0], dict):
+            return {
+                k: np.concatenate(
+                    [self._convert_data(c[k]) for c in decoded_chunks], axis=0
+                )
+                for k in decoded_chunks[0].keys()
+            }
+        return np.concatenate(
+            [self._convert_data(c) for c in decoded_chunks], axis=0
+        )
+
+    def _extract_decoded_values(
+        self,
+        sources: Dict[str, Any],
+        species_ids: Optional[np.ndarray] = None,
+    ) -> Dict[str, np.ndarray]:
+        """Decode and select variables defined in ``self._resolved_decoded_blocks``."""
+        extracted: Dict[str, np.ndarray] = {}
+        for idx, block in enumerate(getattr(self, "_resolved_decoded_blocks", [])):
+            src_name = block["source_dict"]
+            src_key = block["source_key"]
+            src_obj = sources.get(src_name)
+            if src_obj is None:
+                self.raise_error(
+                    f"decoded_values[{idx}] requested source_dict='{src_name}', "
+                    "but it was not collected (None)."
+                )
+            if isinstance(src_obj, dict):
+                if src_key is None:
+                    self.raise_error(
+                        f"decoded_values[{idx}] has source_dict='{src_name}' which is a dict "
+                        f"(available keys: {list(src_obj.keys())}); please specify 'source_key'."
+                    )
+                if src_key not in src_obj:
+                    self.raise_error(
+                        f"decoded_values[{idx}] source_key='{src_key}' not found in "
+                        f"'{src_name}'. Available keys: {list(src_obj.keys())}."
+                    )
+                latent_arr = src_obj[src_key]
+                dataname = f"decoded_values[{idx}]({src_name}.{src_key})"
+            else:
+                if src_key is not None:
+                    self.raise_error(
+                        f"decoded_values[{idx}] specified source_key='{src_key}', but "
+                        f"source_dict='{src_name}' is not a dict ({type(src_obj).__name__}); "
+                        "omit 'source_key' or set it to null."
+                    )
+                latent_arr = src_obj
+                dataname = f"decoded_values[{idx}]({src_name})"
+
+            decoded = self._decode_predictions(
+                latent_arr,
+                species_ids=species_ids,
+                embedding_model=block["embedding_model"],
+                batch_size=block["decode_batch_size"],
+            )
+            parsed = self._parse_selection(block["selection"], decoded, dataname)
+            dup = set(extracted.keys()) & set(parsed.keys())
+            if dup:
+                self.raise_error(
+                    f"Duplicate variable name(s) {sorted(dup)} produced by {dataname}. "
+                    "Ensure each decoded_values block uses unique output names in 'selection'."
+                )
+            extracted.update(parsed)
+        return extracted
 
     def _prepare_labels_for_selection(
         self, labels: Union[Dict[str, np.ndarray], np.ndarray, None]
@@ -546,10 +735,15 @@ class TimeseriesSimplePlotter(SimplePlotter):
             self.pred_selection = self.decode_selection
 
         raw_sids = self._extract_species_ids(data=data, labels=labels, meta=meta)
-        decoded_pred = self._decode_predictions(pred, species_ids=raw_sids)
+        decoded_pred = (
+            self._decode_predictions(pred, species_ids=raw_sids)
+            if self.pred_selection is not None
+            else pred
+        )
         prepared_labels = self._prepare_labels_for_selection(labels)
+        has_decoded_blocks = len(getattr(self, "_resolved_decoded_blocks", [])) > 0
 
-        has_selections = any(
+        has_selections = has_decoded_blocks or any(
             sel is not None
             for sel in (
                 self.labels_selection,
@@ -563,6 +757,20 @@ class TimeseriesSimplePlotter(SimplePlotter):
                 parsed_labels = self._parse_selection(
                     self.labels_selection, prepared_labels, "labels"
                 )
+                parsed_decoded = (
+                    self._extract_decoded_values(
+                        sources={
+                            "pred": pred,
+                            "meta": meta,
+                            "latent": latent,
+                            "labels": labels,
+                            "data": data,
+                        },
+                        species_ids=raw_sids,
+                    )
+                    if has_decoded_blocks
+                    else {}
+                )
                 parsed_latent = self._parse_selection(
                     self.latents_selection, latent, "latent"
                 )
@@ -574,15 +782,20 @@ class TimeseriesSimplePlotter(SimplePlotter):
                 )
                 self.vals = {
                     **parsed_labels,
+                    **parsed_decoded,
                     **parsed_latent,
                     **parsed_pred,
                     **parsed_meta,
                 }
-                if raw_sids is not None and "species_id" not in self.vals and len(self.vals) > 0:
-                    target_len = len(next(iter(self.vals.values())))
-                    self.vals["species_id"] = self._align_species_length(
-                        raw_sids, target_len
-                    )
+                if raw_sids is not None and len(self.vals) > 0:
+                    ref_vals = [
+                        v for k, v in self.vals.items() if k != "species_id"
+                    ]
+                    target_len = len(ref_vals[0]) if ref_vals else len(raw_sids)
+                    if "species_id" not in self.vals or len(self.vals["species_id"]) != target_len:
+                        self.vals["species_id"] = self._align_species_length(
+                            raw_sids, target_len
+                        )
                 if len(self.vals) > 0:
                     self.plot_vals()
             except Exception as e:

@@ -207,3 +207,143 @@ def test_single_species_fallback_without_species_id(tmp_path: Path) -> None:
     ):
         img = out / f"{stem}_test.png"
         assert img.is_file() and img.stat().st_size > 0, f"Missing or empty {img}"
+
+
+def test_topology_dict_label_slices_histograms(tmp_path: Path) -> None:
+    """TimeseriesDataAnalyser reconstructs TOPOLOGY dict labels and plots bond/angle/dihedral histograms."""
+    rng = np.random.default_rng(7)
+    n_seq, seq_len, n_feat = 10, 24, 8
+    arr = rng.normal(size=(n_seq, seq_len, n_feat))
+    total_frames = n_seq * seq_len
+    bonds = rng.normal(loc=1.40, scale=0.03, size=(total_frames, 3))
+    angles = rng.normal(loc=2.09, scale=0.04, size=(total_frames, 4))
+    dih = rng.uniform(-np.pi, np.pi, size=(total_frames, 5))
+    lbl_2d = np.concatenate([bonds, angles, np.cos(dih), np.sin(dih)], axis=1)
+    lbl_flat = lbl_2d.reshape(n_seq, seq_len * lbl_2d.shape[1])
+
+    ds = _StubTimeseriesDataset(arr, labels=lbl_flat, species_ids=[2] * n_seq)
+    ds.dict_label_slices = {
+        "bonds": (0, 3),
+        "angles": (3, 7),
+        "cos_torsions": (7, 12),
+        "sin_torsions": (12, 17),
+    }
+    ds.dict_label_total_width = 17
+
+    analyser = TimeseriesDataAnalyser(
+        args={
+            "datamodule_args": _base_dm_args(with_datareaders=True),
+            "datamodule_labels_list": ["bonds", "angles", "cos_torsions", "sin_torsions"],
+            "parallel": False,
+            "plot_trajectories": False,
+            "plot_timeseries": False,
+            "plot_histograms": False,
+            "plot_temporal_diagnostics": True,
+            "plot_scale_audit": True,
+            "labels_selection": {
+                "bonds": "bonds",
+                "angles": "angles",
+                "dihedrals_cos": "cos_torsions",
+                "dihedrals_sin": "sin_torsions",
+            },
+            "plots_hist_cb": [
+                {"name": "hist_bond_lengths", "x": "bonds", "xlabel": "Bond Length (Å)", "bins": 30},
+                {"name": "hist_bond_angles", "x": "angles", "xlabel": "Bond Angle (rad)", "bins": 30},
+                {"name": "hist_dihedrals", "x": "dihedrals", "xlabel": "Dihedral Angle (rad)", "angles": True, "bins": 30},
+            ],
+        },
+        run_dir=str(tmp_path),
+    )
+    analyser.write_data(ds, label="predict")
+
+    out = Path(analyser.outpath)
+    for fname in (
+        "hist_bond_lengths_predict.png",
+        "hist_bond_angles_predict.png",
+        "hist_dihedrals_predict.png",
+        "temporal_diagnostics_predict.png",
+        "scale_audit_predict.png",
+    ):
+        img = out / fname
+        assert img.is_file() and img.stat().st_size > 0, f"Missing or empty {img}"
+
+
+def test_per_element_topology_histograms_grid_and_dedup(tmp_path: Path) -> None:
+    """per_element=True deduplicates bidirectional angle/dihedral pairs and renders grids & files."""
+    rng = np.random.default_rng(11)
+    n_seq, seq_len, n_feat = 8, 24, 6
+    arr = rng.normal(size=(n_seq, seq_len, n_feat))
+    total_frames = n_seq * seq_len
+
+    bonds = rng.normal(loc=1.40, scale=0.03, size=(total_frames, 3))
+    # Duplicate each angle and dihedral consecutively (mimicking angle_and_torsion_edges)
+    angles_uniq = rng.normal(loc=2.09, scale=0.04, size=(total_frames, 2))
+    angles = np.repeat(angles_uniq, 2, axis=1)
+    dih_uniq = rng.uniform(-np.pi, np.pi, size=(total_frames, 2))
+    dih = np.repeat(dih_uniq, 2, axis=1)
+
+    lbl_2d = np.concatenate([bonds, angles, np.cos(dih), np.sin(dih)], axis=1)
+    lbl_flat = lbl_2d.reshape(n_seq, seq_len * lbl_2d.shape[1])
+
+    ds = _StubTimeseriesDataset(arr, labels=lbl_flat, species_ids=[4] * n_seq)
+    ds.dict_label_slices = {
+        "bonds": (0, 3),
+        "angles": (3, 7),
+        "cos_torsions": (7, 11),
+        "sin_torsions": (11, 15),
+    }
+    ds.dict_label_total_width = 15
+
+    analyser = TimeseriesDataAnalyser(
+        args={
+            "datamodule_args": _base_dm_args(with_datareaders=True),
+            "datamodule_labels_list": ["bonds", "angles", "cos_torsions", "sin_torsions"],
+            "parallel": False,
+            "plot_trajectories": False,
+            "plot_timeseries": False,
+            "plot_histograms": False,
+            "labels_selection": {
+                "bonds": "bonds",
+                "angles": "angles",
+                "dihedrals_cos": "cos_torsions",
+                "dihedrals_sin": "sin_torsions",
+            },
+            "plots_hist_cb": [
+                {
+                    "name": "hist_bond_lengths",
+                    "x": "bonds",
+                    "xlabel": "Bond Length (Å)",
+                    "per_element": True,
+                    "per_element_layout": "both",
+                    "bins": 25,
+                },
+                {
+                    "name": "hist_bond_angles",
+                    "x": "angles",
+                    "xlabel": "Bond Angle (rad)",
+                    "per_element": True,
+                    "per_element_layout": "both",
+                    "bins": 25,
+                },
+                {
+                    "name": "hist_dihedrals",
+                    "x": "dihedrals",
+                    "xlabel": "Dihedral Angle (rad)",
+                    "angles": True,
+                    "per_element": True,
+                    "per_element_layout": "grid",
+                    "bins": 25,
+                },
+            ],
+        },
+        run_dir=str(tmp_path),
+    )
+    analyser.write_data(ds, label="predict")
+
+    out = Path(analyser.outpath)
+    assert (out / "hist_bond_lengths_per_element_predict.png").is_file()
+    assert (out / "hist_bond_angles_per_element_predict.png").is_file()
+    assert (out / "hist_dihedrals_per_element_predict.png").is_file()
+    # 3 bonds, and 4 angle cols deduplicated -> 2 unique individual files
+    assert len(list((out / "hist_bond_lengths_elements").glob("*.png"))) == 3
+    assert len(list((out / "hist_bond_angles_elements").glob("*.png"))) == 2

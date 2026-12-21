@@ -112,8 +112,14 @@ _BUILTINS = {
 for _name, (_source, _attr) in _BUILTINS.items():
     register("likelihoods", _name, _source, _attr, overwrite=True)
 
+_EXTRA_EXPORTS = {
+    "compute_per_dimension_variance": "surrogate_dynamics.likelihoods.variance_stats:compute_per_dimension_variance",
+    "extract_trajectories_from_datamodule": "surrogate_dynamics.likelihoods.variance_stats:extract_trajectories_from_datamodule",
+}
+
 __getattr__, __dir__ = lazy_exports(
-    __name__, {t: f"{m}:{t}" for m, t in _BUILTINS.values()}
+    __name__,
+    {**{t: f"{m}:{t}" for m, t in _BUILTINS.values()}, **_EXTRA_EXPORTS},
 )
 
-__all__ = list({t for m, t in _BUILTINS.values()})
+__all__ = list({t for m, t in _BUILTINS.values()}) + list(_EXTRA_EXPORTS.keys())
