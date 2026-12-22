@@ -1,4 +1,12 @@
-"""TinyTimeMixer (TTM) propagator package."""
+"""TinyTimeMixer (TTM) propagator package.
+
+Upstream Provenance
+-------------------
+``configuration_tinytimemixer.py`` and ``modeling_tinytimemixer.py`` are vendored
+and minimally adapted (e.g. bfloat16/float16 FFT upcasting) from IBM Granite
+``granite-tsfm`` (https://github.com/ibm-granite/granite-tsfm), licensed under
+the Apache License 2.0.
+"""
 
 from surrogate_dynamics.propagators.ttm.configuration_tinytimemixer import (
     TinyTimeMixerConfig,

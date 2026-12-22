@@ -86,6 +86,7 @@ class TimeseriesDataAnalyser(SimpleDataAnalyser):
           when labels are per-sequence ``(n_datapoints, n_labels)``, so selected
           labels and features share the same 1-D length in ``self.vals``.
         """
+        self._traj_array = None
         datapoints, labelpoints = data.get_data()
         arr = np.asarray(datapoints)
         if arr.ndim == 2:
@@ -110,11 +111,24 @@ class TimeseriesDataAnalyser(SimpleDataAnalyser):
         elif lbl_arr.ndim == 3:
             lbl_arr = lbl_arr.reshape(-1, lbl_arr.shape[-1])
 
+        dict_slices = getattr(data, "dict_label_slices", None)
+        dict_total_w = int(getattr(data, "dict_label_total_width", 0) or 0)
+        has_dict_slices = (
+            isinstance(dict_slices, dict) and bool(dict_slices) and dict_total_w > 0
+        )
+
+        # Only repeat per-sequence labels when they are truly sequence-level
+        # (not already flattened across sequence_length via dict_label_slices).
         if (
             self._traj_array.ndim == 3
             and self._traj_array.shape[1] > 1
             and len(lbl_arr) == self._traj_array.shape[0]
             and len(datapoints_2d) == self._traj_array.shape[0] * self._traj_array.shape[1]
+            and not (
+                has_dict_slices
+                and lbl_arr.ndim == 2
+                and lbl_arr.shape[1] == self._traj_array.shape[1] * dict_total_w
+            )
         ):
             lbl_arr = np.repeat(lbl_arr, self._traj_array.shape[1], axis=0)
 
@@ -124,16 +138,19 @@ class TimeseriesDataAnalyser(SimpleDataAnalyser):
         self._species_names_map = self._resolve_species_names(self._species_ids)
         self._embedding_model = getattr(data, "embedding_model", None)
 
-        dict_slices = getattr(data, "dict_label_slices", None)
-        dict_total_w = int(getattr(data, "dict_label_total_width", 0) or 0)
         if (
-            isinstance(dict_slices, dict)
-            and dict_slices
-            and dict_total_w > 0
+            has_dict_slices
             and lbl_arr.size > 0
-            and lbl_arr.size % dict_total_w == 0
+            and (
+                (lbl_arr.ndim == 2 and lbl_arr.shape[1] == dict_total_w)
+                or lbl_arr.size % dict_total_w == 0
+            )
         ):
-            lbl_2d = lbl_arr.reshape(-1, dict_total_w)
+            lbl_2d = (
+                lbl_arr
+                if (lbl_arr.ndim == 2 and lbl_arr.shape[1] == dict_total_w)
+                else lbl_arr.reshape(-1, dict_total_w)
+            )
             labelpoints_out: Union[np.ndarray, Dict[str, np.ndarray]] = {
                 k: lbl_2d[:, s:e] for k, (s, e) in dict_slices.items()
             }
@@ -338,7 +355,33 @@ class TimeseriesDataAnalyser(SimpleDataAnalyser):
         )
 
         try:
-            super().write_data(data, label=label)
+            parsed_data = self._parse_selection(
+                self.data_selection, datapoints, "data"
+            )
+            parsed_labels = self._parse_selection(
+                self.labels_selection, labelpoints, "labels"
+            )
+        except Exception as e:
+            self.log_exception(f"Error occurred while parsing selections: {e}")
+            self.data_selection = orig_data_sel
+            return
+
+        try:
+            all_names = list(parsed_labels.keys()) + list(parsed_data.keys())
+            if len(all_names) == 0:
+                self.log_exception(
+                    "No labels, data found after parsing selections. Nothing to plot."
+                )
+                return
+
+            if len(all_names) != len(set(all_names)):
+                raise ValueError(
+                    f"Duplicate names found in labels and data keys. "
+                    f"All names must be unique. Found names: {all_names}"
+                )
+            self.vals = {**parsed_labels, **parsed_data}
+            self.plot_vals()
+            self._plot_configured_histograms(self.vals)
         finally:
             self.data_selection = orig_data_sel
 
@@ -610,6 +653,7 @@ class TimeseriesDataAnalyser(SimpleDataAnalyser):
 
         step_distributions: List[np.ndarray] = []
         step_labels: List[str] = []
+        step_colors: List[Any] = []
 
         for color, sid in zip(colors, uniq_species):
             sub = traj_array[sids == sid]  # (N_s, T, D)
@@ -653,6 +697,7 @@ class TimeseriesDataAnalyser(SimpleDataAnalyser):
             ratio = med_step / spread if spread > 1e-12 else 0.0
             step_distributions.append(step_norms if len(step_norms) > 0 else np.array([0.0]))
             step_labels.append(f"{sp_name}\n(r={ratio:.2f})")
+            step_colors.append(color)
 
         ax_acf.axhline(0.0, color="gray", linestyle=":", linewidth=0.9)
         if output_chunk is not None and 1 <= output_chunk < seq_len:
@@ -676,7 +721,7 @@ class TimeseriesDataAnalyser(SimpleDataAnalyser):
                 patch_artist=True,
                 showfliers=False,
             )
-            for patch, color in zip(bp["boxes"], colors[: len(step_distributions)]):
+            for patch, color in zip(bp["boxes"], step_colors):
                 patch.set_facecolor(color)
                 patch.set_alpha(0.65)
             ax_step.set_xticks(np.arange(1, len(step_labels) + 1))
@@ -748,8 +793,9 @@ class TimeseriesDataAnalyser(SimpleDataAnalyser):
         if finite_mask.sum() < 2:
             return
 
-        flat_clean = np.where(np.isfinite(flat), flat, 0.0)
-        proj_all, var_ratio = self._fit_or_transform_shared_pca(flat_clean)
+        proj_finite, var_ratio = self._fit_or_transform_shared_pca(flat[finite_mask])
+        proj_all = np.full((len(flat), 2), np.nan, dtype=np.float64)
+        proj_all[finite_mask] = proj_finite
         proj_3d = proj_all.reshape(n_total, seq_len, 2)
 
         def _render_2d_map(
@@ -858,16 +904,17 @@ class TimeseriesDataAnalyser(SimpleDataAnalyser):
             try:
                 import umap  # type: ignore
 
-                max_u = min(int(self.max_embedding_points or 6000), len(flat_clean))
+                finite_indices = np.flatnonzero(finite_mask)
+                max_u = min(int(self.max_embedding_points or 6000), len(finite_indices))
                 rng = np.random.default_rng(0)
                 sub_idx = (
-                    rng.choice(len(flat_clean), size=max_u, replace=False)
-                    if len(flat_clean) > max_u
-                    else np.arange(len(flat_clean))
+                    rng.choice(finite_indices, size=max_u, replace=False)
+                    if len(finite_indices) > max_u
+                    else finite_indices
                 )
                 reducer = umap.UMAP(n_components=2, random_state=0)
-                u_coords = np.full((len(flat_clean), 2), np.nan, dtype=np.float64)
-                u_coords[sub_idx] = reducer.fit_transform(flat_clean[sub_idx])
+                u_coords = np.full((len(flat), 2), np.nan, dtype=np.float64)
+                u_coords[sub_idx] = reducer.fit_transform(flat[sub_idx])
                 _render_2d_map(
                     coords_2d=u_coords,
                     traj_2d=u_coords.reshape(n_total, seq_len, 2),
@@ -1294,7 +1341,7 @@ class TimeseriesDataAnalyser(SimpleDataAnalyser):
             or bool(s.get("plot_pooled", False))
         ]
 
-        if pooled_specs or (self.plot_histograms and not all_specs):
+        if pooled_specs:
             orig = self.plots_hist_cb
             try:
                 self.plots_hist_cb = pooled_specs

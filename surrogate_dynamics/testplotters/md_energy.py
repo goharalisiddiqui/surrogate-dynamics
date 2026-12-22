@@ -2,13 +2,25 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import matplotlib.pyplot as plt
 import numpy as np
-import openmm
-import openmm.app as app
-import openmm.unit as unit
-from openmm.app.forcefield import _createResidueSignature
-from openmm.app.internal import compiled
 
 from surrogate_dynamics.testplotters.simple import TimeseriesSimplePlotter
+from surrogate_dynamics.topology_utils import _canonical_atom_tuple
+
+
+def _import_openmm():
+    """Lazily import OpenMM modules with an actionable error when absent."""
+    try:
+        import openmm
+        import openmm.app as app
+        import openmm.unit as unit
+        from openmm.app.forcefield import _createResidueSignature
+        from openmm.app.internal import compiled
+    except ImportError as exc:
+        raise ImportError(
+            "InternalEnergyPlotter requires OpenMM. Install it via "
+            "`conda install -c conda-forge openmm` or `pip install surrogate-dynamics[openmm]`."
+        ) from exc
+    return openmm, app, unit, _createResidueSignature, compiled
 
 _FORCEFIELD_ALIASES: Dict[str, str] = {
     "amber03": "amber03.xml",
@@ -23,7 +35,7 @@ _FORCEFIELD_ALIASES: Dict[str, str] = {
 
 
 class InternalEnergyPlotter(TimeseriesSimplePlotter):
-    """
+    r"""
     Test plotter that computes molecular internal potential energies (harmonic bond,
     harmonic angle, and periodic torsion energies) from decoded internal coordinate
     predictions and plots the energy trajectory and distribution.
@@ -70,7 +82,7 @@ class InternalEnergyPlotter(TimeseriesSimplePlotter):
     _IDENTIFIER = "INTERNAL_ENERGY"
     _COMPATIBLE_DATAMODULES: List[str] = ["ATOMISTIC_TRAJECTORY"]
     _COMPATIBLE_EMBEDDINGS: List[str] = ["BGE", "BGE_V2"]
-    _REQUIRED_ARGS = TimeseriesSimplePlotter._REQUIRED_ARGS + ["datamodule"]
+    _REQUIRED_ARGS = list(TimeseriesSimplePlotter._REQUIRED_ARGS)
     _OPTIONAL_ARGS = TimeseriesSimplePlotter._OPTIONAL_ARGS.copy()
     _OPTIONAL_ARGS.update({
         "forcefield": "amber03",
@@ -215,8 +227,8 @@ class InternalEnergyPlotter(TimeseriesSimplePlotter):
 
     @staticmethod
     def _disambiguate_template_matcher(
-        ff_obj: app.ForceField,
-        res: app.Topology,
+        ff_obj: Any,
+        res: Any,
         bonded_to_atom: Any,
         ignore_external_bonds: bool,
         ignore_extra_particles: bool,
@@ -225,25 +237,8 @@ class InternalEnergyPlotter(TimeseriesSimplePlotter):
         Template matcher registered on :class:`openmm.app.ForceField` to disambiguate
         merged residues when multiple templates share the same graph connectivity
         (such as ``ALAD`` and ``AANM`` in ``charmm36.xml``).
-
-        Parameters
-        ----------
-        ff_obj : openmm.app.ForceField
-            Active OpenMM ForceField object.
-        res : openmm.app.Residue
-            Residue being matched.
-        bonded_to_atom : list
-            Adjacency list of bonded atoms.
-        ignore_external_bonds : bool
-            Whether external bonds are ignored.
-        ignore_extra_particles : bool
-            Whether extra particles are ignored.
-
-        Returns
-        -------
-        Any or None
-            Matched force-field template or ``None``.
         """
+        _, _, _, _createResidueSignature, compiled = _import_openmm()
         sig = _createResidueSignature([a.element for a in res.atoms()])
         if sig in ff_obj._templateSignatures:
             matches = [
@@ -265,18 +260,13 @@ class InternalEnergyPlotter(TimeseriesSimplePlotter):
                 return matches[0]
         return None
 
-    def _build_openmm_topology(self) -> Tuple[app.Topology, List[int]]:
+    def _build_openmm_topology(self) -> Tuple[Any, List[int]]:
         """
         Construct an :class:`openmm.app.Topology` for the solute molecule from
         ``self.datamodule.datareader`` and return the mapping from selected atom
         indices ``0..N_sel-1`` to OpenMM particle indices.
-
-        Returns
-        -------
-        tuple of (openmm.app.Topology, list of int)
-            - ``topology``: OpenMM Topology containing the full solute residues.
-            - ``sel_to_omm``: Mapping from selected atom index to OpenMM atom index.
         """
+        _, app, _, _, _ = _import_openmm()
         datareader = getattr(self.datamodule, "datareader", None)
         if datareader is None:
             self.raise_error(
@@ -300,21 +290,38 @@ class InternalEnergyPlotter(TimeseriesSimplePlotter):
 
         solute = mol.residues.atoms
         top = app.Topology()
-        chain = top.addChain()
-        res_map: Dict[int, Any] = {}
+        chain_map: Dict[str, Any] = {}
+        res_map: Dict[Tuple[str, int], Any] = {}
         atom_map: Dict[int, Any] = {}
 
         for res in mol.residues:
-            omm_res = top.addResidue(res.resname, chain, id=str(res.resid))
-            res_map[int(res.resid)] = omm_res
+            seg_key = str(getattr(res, "segid", "") or "")
+            if seg_key not in chain_map:
+                chain_map[seg_key] = top.addChain(id=seg_key or None)
+            res_key = (seg_key, int(res.resid))
+            res_map[res_key] = top.addResidue(res.resname, chain_map[seg_key], id=str(res.resid))
 
         for atom in solute:
-            el_sym = getattr(atom, "element", "") or ""
+            el_sym = (getattr(atom, "element", "") or "").strip()
             if not el_sym:
                 alpha_chars = "".join([c for c in atom.name if c.isalpha()])
-                el_sym = alpha_chars[0].upper() if alpha_chars else "C"
+                # Try two-letter TitleCase symbol first (e.g. Cl, Na, Fe), then single letter
+                if len(alpha_chars) >= 2:
+                    cand2 = alpha_chars[:2].capitalize()
+                    try:
+                        app.Element.getBySymbol(cand2)
+                        el_sym = cand2
+                    except KeyError:
+                        el_sym = alpha_chars[0].upper()
+                elif len(alpha_chars) == 1:
+                    el_sym = alpha_chars[0].upper()
+                else:
+                    el_sym = "C"
+            else:
+                el_sym = el_sym.capitalize()
             elem = app.Element.getBySymbol(el_sym)
-            omm_atom = top.addAtom(atom.name, elem, res_map[int(atom.resid)])
+            seg_key = str(getattr(atom, "segid", "") or "")
+            omm_atom = top.addAtom(atom.name, elem, res_map[(seg_key, int(atom.resid))])
             atom_map[int(atom.index)] = omm_atom
 
         solute_indices = {int(idx) for idx in solute.indices}
@@ -336,9 +343,16 @@ class InternalEnergyPlotter(TimeseriesSimplePlotter):
         """
         Parameterize the molecular topology with :class:`openmm.app.ForceField` and
         populate ``self.bond_r0``, ``self.bond_k``, ``self.angle_theta0``,
-        ``self.angle_k``, and ``self.torsion_terms`` aligned with
-        ``self.embedding_model.decoder_net``.
+        ``self.angle_k``, and ``self.torsion_terms`` aligned with unique internal
+        coordinates from ``self.embedding_model.decoder_net``.
         """
+        openmm, app, unit, _, _ = _import_openmm()
+        dist_unit = str(self.distance_unit).strip().lower()
+        if dist_unit not in ("angstrom", "angstroms", "a", "nm", "nanometer", "nanometers"):
+            self.raise_error(
+                f"Unsupported distance_unit '{self.distance_unit}'. "
+                "Supported values: 'angstrom' or 'nm'."
+            )
         ff_files = self._resolve_forcefield_files(self.forcefield)
         self.log_info(
             f"Parameterizing molecular topology using OpenMM ForceField {ff_files}..."
@@ -409,7 +423,13 @@ class InternalEnergyPlotter(TimeseriesSimplePlotter):
 
         bond_r0_list: List[float] = []
         bond_k_list: List[float] = []
-        for i, j in bond_index:
+        bond_cols: List[int] = []
+        seen_bonds = set()
+        for col_idx, (i, j) in enumerate(bond_index):
+            canon = _canonical_atom_tuple((int(i), int(j)))
+            if canon in seen_bonds:
+                continue
+            seen_bonds.add(canon)
             oi, oj = sel_to_omm[int(i)], sel_to_omm[int(j)]
             key = (min(oi, oj), max(oi, oj))
             if key not in bond_lookup:
@@ -418,12 +438,20 @@ class InternalEnergyPlotter(TimeseriesSimplePlotter):
                     f"HarmonicBondForce for force field {ff_files}."
                 )
             r0_nm, k_val = bond_lookup[key]
+            bond_cols.append(col_idx)
             bond_r0_list.append(r0_nm)
             bond_k_list.append(k_val)
 
+        # Deduplicate bidirectional (2k, 2k+1) angle edges emitted by BondGraphDecoder
         angle_theta0_list: List[float] = []
         angle_k_list: List[float] = []
-        for i, j, k in angle_index:
+        angle_cols: List[int] = []
+        seen_angles = set()
+        for col_idx, (i, j, k) in enumerate(angle_index):
+            canon = _canonical_atom_tuple((int(i), int(j), int(k)))
+            if canon in seen_angles:
+                continue
+            seen_angles.add(canon)
             oi, oj, ok = sel_to_omm[int(i)], sel_to_omm[int(j)], sel_to_omm[int(k)]
             key = (min(oi, ok), oj, max(oi, ok))
             if key not in angle_lookup:
@@ -432,20 +460,32 @@ class InternalEnergyPlotter(TimeseriesSimplePlotter):
                     f"HarmonicAngleForce for force field {ff_files}."
                 )
             theta0_rad, k_val = angle_lookup[key]
+            angle_cols.append(col_idx)
             angle_theta0_list.append(theta0_rad)
             angle_k_list.append(k_val)
 
+        # Deduplicate bidirectional (2k, 2k+1) torsion edges emitted by BondGraphDecoder
         torsion_terms_list: List[List[Tuple[int, float, float]]] = []
-        for i, j, k, l in torsion_index:
-            oi, oj, ok, ol = (
+        torsion_cols: List[int] = []
+        seen_torsions = set()
+        for col_idx, (i, j, k, m) in enumerate(torsion_index):
+            canon = _canonical_atom_tuple((int(i), int(j), int(k), int(m)))
+            if canon in seen_torsions:
+                continue
+            seen_torsions.add(canon)
+            oi, oj, ok, om = (
                 sel_to_omm[int(i)],
                 sel_to_omm[int(j)],
                 sel_to_omm[int(k)],
-                sel_to_omm[int(l)],
+                sel_to_omm[int(m)],
             )
-            terms = torsion_lookup.get((oi, oj, ok, ol), [])
+            terms = torsion_lookup.get((oi, oj, ok, om), [])
+            torsion_cols.append(col_idx)
             torsion_terms_list.append(terms)
 
+        self._bond_cols = np.array(bond_cols, dtype=int)
+        self._angle_cols = np.array(angle_cols, dtype=int)
+        self._torsion_cols = np.array(torsion_cols, dtype=int)
         self.bond_r0 = np.array(bond_r0_list, dtype=np.float64)
         self.bond_k = np.array(bond_k_list, dtype=np.float64)
         self.angle_theta0 = np.array(angle_theta0_list, dtype=np.float64)
@@ -456,20 +496,11 @@ class InternalEnergyPlotter(TimeseriesSimplePlotter):
         """
         Compute per-frame harmonic bond potential energy
         $E_{\\mathrm{bond}} = \\sum_b \\frac{1}{2} k_b (r_b - r_{0,b})^2$.
-
-        Parameters
-        ----------
-        decoded : dict of str to numpy.ndarray
-            Decoded internal coordinates containing ``'bond_dist'`` of shape
-            ``(n_frames, n_bonds)``.
-
-        Returns
-        -------
-        numpy.ndarray
-            1-D array of bond energies in kJ/mol of shape ``(n_frames,)``.
         """
         bond_distances = np.asarray(decoded["bond_dist"], dtype=np.float64)
-        if str(self.distance_unit).lower() in ("angstrom", "angstroms", "a"):
+        if getattr(self, "_bond_cols", None) is not None and bond_distances.shape[1] != len(self.bond_r0):
+            bond_distances = bond_distances[:, self._bond_cols]
+        if str(self.distance_unit).strip().lower() in ("angstrom", "angstroms", "a"):
             bond_distances = bond_distances * 0.1
         diff = bond_distances - self.bond_r0[np.newaxis, :]
         energies = 0.5 * self.bond_k[np.newaxis, :] * (diff**2)
@@ -479,19 +510,10 @@ class InternalEnergyPlotter(TimeseriesSimplePlotter):
         """
         Compute per-frame harmonic angle potential energy
         $E_{\\mathrm{angle}} = \\sum_a \\frac{1}{2} k_{\\theta,a} (\\theta_a - \\theta_{0,a})^2$.
-
-        Parameters
-        ----------
-        decoded : dict of str to numpy.ndarray
-            Decoded internal coordinates containing ``'angle'`` of shape
-            ``(n_frames, n_angles)``.
-
-        Returns
-        -------
-        numpy.ndarray
-            1-D array of angle energies in kJ/mol of shape ``(n_frames,)``.
         """
         angle_values = np.asarray(decoded["angle"], dtype=np.float64)
+        if getattr(self, "_angle_cols", None) is not None and angle_values.shape[1] != len(self.angle_theta0):
+            angle_values = angle_values[:, self._angle_cols]
         diff = angle_values - self.angle_theta0[np.newaxis, :]
         energies = 0.5 * self.angle_k[np.newaxis, :] * (diff**2)
         return np.sum(energies, axis=1)
@@ -502,20 +524,12 @@ class InternalEnergyPlotter(TimeseriesSimplePlotter):
         """
         Compute per-frame periodic torsion potential energy
         $E_{\\mathrm{torsion}} = \\sum_d \\sum_m k_{\\phi,d,m} (1 + \\cos(n_{d,m} \\phi_d - \\delta_{d,m}))$.
-
-        Parameters
-        ----------
-        decoded : dict of str to numpy.ndarray
-            Decoded internal coordinates containing ``'dihedral_cos'`` and
-            ``'dihedral_sin'`` of shape ``(n_frames, n_torsions)``.
-
-        Returns
-        -------
-        numpy.ndarray
-            1-D array of torsion energies in kJ/mol of shape ``(n_frames,)``.
         """
         dihedral_cos = np.asarray(decoded["dihedral_cos"], dtype=np.float64)
         dihedral_sin = np.asarray(decoded["dihedral_sin"], dtype=np.float64)
+        if getattr(self, "_torsion_cols", None) is not None and dihedral_cos.shape[1] != len(self.torsion_terms):
+            dihedral_cos = dihedral_cos[:, self._torsion_cols]
+            dihedral_sin = dihedral_sin[:, self._torsion_cols]
         dihedral_angles = np.arctan2(dihedral_sin, dihedral_cos)
         n_frames = dihedral_angles.shape[0]
         total_torsion = np.zeros(n_frames, dtype=np.float64)
@@ -639,7 +653,12 @@ class InternalEnergyPlotter(TimeseriesSimplePlotter):
         meta : Any
             Accumulated metadata.
         """
-        decoded_pred = self._decode_predictions(pred)
+        species_ids = (
+            meta.get("species_id")
+            if isinstance(meta, dict) and "species_id" in meta
+            else None
+        )
+        decoded_pred = self._decode_predictions(pred, species_ids=species_ids)
         if not isinstance(decoded_pred, dict):
             self.raise_error(
                 f"{type(self).__name__} expected decoded predictions to be a "

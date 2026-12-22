@@ -23,13 +23,15 @@ from jaxtyping import Bool, Float, Int
 from torch import nn
 
 from surrogate_dynamics.propagators.moirai2.modules.attn import GroupedQueryAttention
-from surrogate_dynamics.propagators.moirai2.modules.feed_forward import (
-    FeedForward, 
-    GatedLinearUnitFeedForward, 
-    MoEFeedForward
-)
 from surrogate_dynamics.propagators.moirai2.modules.attn_bias import AttentionBias
-from surrogate_dynamics.propagators.moirai2.modules.attn_projection import QueryKeyProjection
+from surrogate_dynamics.propagators.moirai2.modules.attn_projection import (
+    QueryKeyProjection,
+)
+from surrogate_dynamics.propagators.moirai2.modules.feed_forward import (
+    FeedForward,
+    GatedLinearUnitFeedForward,
+    MoEFeedForward,
+)
 
 
 class TransformerEncoderLayer(nn.Module):

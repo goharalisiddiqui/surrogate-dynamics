@@ -2,19 +2,16 @@
 
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-import numpy as np
 import torch
 import torch.nn.functional as F
 from einops import rearrange
 
-from collective_encoder.common.registry import get_module
 from surrogate_dynamics.finetuning import apply_lora_to_module
 from surrogate_dynamics.propagators.base import AutoregressivePropagatorBase
 from surrogate_dynamics.propagators.ttm.configuration_tinytimemixer import (
     TinyTimeMixerConfig,
 )
 from surrogate_dynamics.propagators.ttm.modeling_tinytimemixer import (
-    TinyTimeMixerDecoder,
     TinyTimeMixerForPrediction,
     TinyTimeMixerForPredictionHead,
 )
@@ -47,7 +44,6 @@ class TinyTimeMixer(AutoregressivePropagatorBase):
     """
 
     _IDENTIFIER = "TTM"
-    _IDENTFIER = "TTM"
     _REQUIRED_ARGS = [
         "prediction_length",
         "context_length",
@@ -92,8 +88,6 @@ class TinyTimeMixer(AutoregressivePropagatorBase):
         }
     )
 
-    _AUTOREGRESSIVE_TYPES = ("autoregressive", "autoregressive_rollout", "rollout")
-    _TEACHER_FORCED_TYPES = ("teacher_forced", "teacher-forced", "teacher")
     _LOADING_FROM_CHECKPOINT: bool = False
 
     @staticmethod
@@ -194,20 +188,20 @@ class TinyTimeMixer(AutoregressivePropagatorBase):
 
         if self.likelihood is not None:
             l_args = dict(self.likelihood_args or {})
-            if getattr(self.propagator.config, "multi_quantile_head", False):
-                if "quantiles" not in l_args:
-                    l_args.setdefault(
-                        "quantiles", list(self.propagator.config.quantile_levels)
-                    )
+            if (
+                self._is_quantile_likelihood_spec(self.likelihood)
+                and getattr(self.propagator.config, "multi_quantile_head", False)
+                and "quantiles" not in l_args
+            ):
+                l_args.setdefault(
+                    "quantiles", list(self.propagator.config.quantile_levels)
+                )
             self.set_likelihood(self.likelihood, l_args)
 
         self.losses = {
             "loss_prop": self.loss_prop,
         }
-        self.metrics = {
-            "mae_prop": self.metric_mae_prop,
-        }
-        self.test_metrics = self.metrics.copy()
+        self._set_propagator_metrics({"mae_prop": self.metric_mae_prop})
 
     @classmethod
     def load_from_checkpoint(cls, *args: Any, **kwargs: Any) -> "TinyTimeMixer":
@@ -230,21 +224,6 @@ class TinyTimeMixer(AutoregressivePropagatorBase):
                 "used during fine-tuning. Please set prediction_type='teacher_forced' "
                 "when fine-tuning."
             )
-
-    def _validate_prediction_type(self) -> None:
-        """Validate that ``self.prediction_type`` is a supported forecasting mode."""
-        pred_type = str(self.prediction_type).strip().lower()
-        valid = self._AUTOREGRESSIVE_TYPES + self._TEACHER_FORCED_TYPES
-        if pred_type not in valid:
-            self.raise_error(
-                f"Invalid prediction_type='{self.prediction_type}'. "
-                f"Expected one of {valid}."
-            )
-        self.prediction_type = pred_type
-
-    def _is_autoregressive(self) -> bool:
-        """Return ``True`` if configured for autoregressive rollout."""
-        return str(self.prediction_type).strip().lower() in self._AUTOREGRESSIVE_TYPES
 
     def _validate_lora_config(self) -> None:
         """Validate that LoRA or backbone freezing is only used with ``pretrain_weights``."""
@@ -456,7 +435,7 @@ class TinyTimeMixer(AutoregressivePropagatorBase):
 
     def _apply_lora_or_freeze(self) -> None:
         """Apply LoRA adapters or freeze the TTM backbone according to configuration."""
-        if self.lora:
+        if bool(self.lora) or bool(self.lora_args):
             lora_cfg = dict(self.lora_args or {})
             target_modules = lora_cfg.get(
                 "target_modules", DEFAULT_TTM_LORA_TARGET_MODULES
@@ -489,21 +468,6 @@ class TinyTimeMixer(AutoregressivePropagatorBase):
                 f"Froze TinyTimeMixer backbone: trainable params="
                 f"{trainable_params:,} / {total_params:,}."
             )
-
-    def _get_train_params(self) -> List[torch.nn.Parameter]:
-        """Return all trainable parameters (``requires_grad=True``) for optimization."""
-        params_from_losses = []
-        for loss in self.losses.values():
-            if hasattr(loss, "parameters"):
-                params_from_losses.extend(loss.parameters())
-        all_params = list(self.parameters()) + params_from_losses
-        trainable_params = [p for p in all_params if p.requires_grad]
-        if len(trainable_params) == 0:
-            self.raise_error(
-                "TinyTimeMixer has no trainable parameters (all parameters have "
-                "requires_grad=False)."
-            )
-        return trainable_params
 
     # ------------------------------------------------------------------
     # Normalization
@@ -771,13 +735,15 @@ class TinyTimeMixer(AutoregressivePropagatorBase):
     ) -> None:
         """Override or set likelihood, defaulting quantiles when multi-quantile head is active."""
         l_args = dict(likelihood_args or {})
-        if hasattr(self, "propagator") and getattr(
-            self.propagator.config, "multi_quantile_head", False
+        if (
+            self._is_quantile_likelihood_spec(likelihood)
+            and hasattr(self, "propagator")
+            and getattr(self.propagator.config, "multi_quantile_head", False)
+            and "quantiles" not in l_args
         ):
-            if "quantiles" not in l_args:
-                l_args.setdefault(
-                    "quantiles", list(self.propagator.config.quantile_levels)
-                )
+            l_args.setdefault(
+                "quantiles", list(self.propagator.config.quantile_levels)
+            )
         super().set_likelihood(likelihood, l_args)
 
     def _forward_autoregressive(
@@ -855,24 +821,6 @@ class TinyTimeMixer(AutoregressivePropagatorBase):
     # ------------------------------------------------------------------
     # Losses & Metrics
     # ------------------------------------------------------------------
-
-    def _resolve_future_target(
-        self,
-        output: torch.Tensor,
-        labels: Optional[torch.Tensor],
-        meta: Dict[str, Any],
-    ) -> torch.Tensor:
-        """Resolve ground-truth future target tensor from ``meta`` or ``labels``."""
-        future_target = meta.get("future_target")
-        if future_target is not None:
-            return future_target.to(device=output.device, dtype=output.dtype)
-        if labels is not None and labels.numel() == output.numel():
-            return labels.to(device=output.device, dtype=output.dtype).view_as(output)
-        self.raise_error(
-            "TinyTimeMixer requires 'future_target' in the input batch (via "
-            "DartsTimeseriesDataset with prediction_length > 0) or matching target "
-            "labels to compute loss/metrics."
-        )
 
     def loss_prop(
         self,
@@ -958,125 +906,6 @@ class TinyTimeMixer(AutoregressivePropagatorBase):
             mae = abs_err.mean()
 
         return mae, {}
-
-    # ------------------------------------------------------------------
-    # Validation & Test Plotter Hooks
-    # ------------------------------------------------------------------
-
-    def on_validation_epoch_start(self) -> None:
-        """Mark validation stage active and reset autoregressive rollout context."""
-        self._in_validation = True
-        self._rollout_context = None
-
-    def on_validation_epoch_end(self) -> None:
-        """Mark validation stage complete and reset autoregressive rollout context."""
-        self._in_validation = False
-        self._rollout_context = None
-
-    def _plot_test_start(self) -> None:
-        """Initialize test plotters prior to evaluation."""
-        self._rollout_context = None
-        dm = self._resolve_datamodule()
-        if (
-            self._is_autoregressive()
-            and dm is not None
-            and getattr(dm, "sequential", True) is False
-        ):
-            self.log_warn(
-                "Autoregressive rollout (prediction_type='autoregressive') is running "
-                "on a DataModule with sequential=False: rollout predictions are "
-                "generated continuously from the first context window, so frame-wise "
-                "test_mae_prop is compared against non-sequential windows."
-            )
-        ds = (
-            dm.get_any_dataset()
-            if (dm is not None and hasattr(dm, "get_any_dataset"))
-            else None
-        )
-        dm_embedding_model = (
-            getattr(ds, "embedding_model", None) or getattr(ds, "embedding_layer", None)
-            if ds is not None
-            else None
-        )
-
-        updated_plotters = []
-        for name, args in self.test_plotters:
-            plotter_args = (args or {}).copy()
-            try:
-                plotter_cls = get_module("testplotters", name)
-                required_args = getattr(plotter_cls, "_REQUIRED_ARGS", [])
-                optional_args = getattr(plotter_cls, "_OPTIONAL_ARGS", {})
-                if (
-                    "embedding_model" in required_args
-                    and plotter_args.get("embedding_model") is None
-                    and dm_embedding_model is not None
-                ):
-                    plotter_args["embedding_model"] = dm_embedding_model
-                if (
-                    ("datamodule" in required_args or "datamodule" in optional_args)
-                    and plotter_args.get("datamodule") is None
-                    and dm is not None
-                ):
-                    plotter_args["datamodule"] = dm
-            except Exception:
-                pass
-            updated_plotters.append((name, plotter_args))
-
-        self.test_plotters = updated_plotters
-        super()._plot_test_start()
-
-    def _plot_test_batch(
-        self,
-        inp: Any,
-        latent: torch.Tensor,
-        output: torch.Tensor,
-        labels: Any,
-        meta: Dict[str, Any],
-        datamodule: Any = None,
-    ) -> None:
-        """Format sequence predictions, latents, and future horizon labels for test plotters."""
-        dm = self._resolve_datamodule(datamodule)
-        label_names = dm.get_label_names() if dm is not None else []
-        n_labels = len(label_names)
-        seq_len = int(self.context_length + self.prediction_length)
-
-        if isinstance(labels, torch.Tensor) and n_labels > 0:
-            batch_size = labels.shape[0]
-            if (
-                labels.ndim == 3
-                and labels.shape[1] >= self.context_length + self.prediction_length
-            ):
-                future_labels = labels[
-                    :,
-                    self.context_length : self.context_length + self.prediction_length,
-                    :,
-                ]
-                labels = future_labels.reshape(-1, n_labels)
-            elif labels.ndim == 2 and labels.shape[1] == seq_len * n_labels:
-                labels_3d = labels.reshape(batch_size, seq_len, n_labels)
-                future_labels = labels_3d[
-                    :,
-                    self.context_length : self.context_length + self.prediction_length,
-                    :,
-                ]
-                labels = future_labels.reshape(-1, n_labels)
-            elif (
-                labels.ndim == 2
-                and labels.shape[1] == self.prediction_length * n_labels
-            ):
-                labels = labels.reshape(-1, n_labels)
-
-        if isinstance(output, torch.Tensor) and output.ndim == 3:
-            output = output.reshape(-1, output.shape[-1])
-        if isinstance(latent, torch.Tensor) and latent.ndim == 3:
-            latent = latent.reshape(-1, latent.shape[-1])
-
-        super()._plot_test_batch(inp, latent, output, labels, meta, datamodule=dm)
-
-    def _plot_test_finish(self) -> None:
-        """Finalize test plotters and reset autoregressive rollout state."""
-        self._rollout_context = None
-        super()._plot_test_finish()
 
     @torch.inference_mode()
     def predict_step(

@@ -5,6 +5,7 @@ from einops import rearrange
 from jaxtyping import Float, Int
 from torch import nn
 
+
 class AttentionBias(nn.Module, abc.ABC):
     def __init__(
         self,
@@ -50,4 +51,4 @@ class BinaryAttentionBias(AttentionBias):
             group=self.num_groups,
             hpg=self.heads_per_group,
         )
-        return bias
+        return bias.to(dtype=query.dtype)

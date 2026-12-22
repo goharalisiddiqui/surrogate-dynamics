@@ -1,14 +1,14 @@
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
-
 from collective_encoder.testplotters.base import BaseTestPlotter
+
 from surrogate_dynamics.utils import calculate_transfer_matrix
 
 
 class TransferOperatorPlotter(BaseTestPlotter):
-    """
+    r"""
     Test plotter that estimates the linear transfer (Koopman) operator
     $K(\tau) = C_0^{-1} C_\tau$ on predicted latent trajectories, computes its
     eigenvalue spectrum and eigenvectors, and evaluates implied relaxation
@@ -30,8 +30,10 @@ class TransferOperatorPlotter(BaseTestPlotter):
         - ``center_data`` (bool, default False): Whether to mean-center trajectory
           features before computing $C_0$ and $C_\tau$.
         - ``skip_stationary_mode`` (bool, default True): Whether to exclude the
-          leading eigenvalue $\lambda_0$ when computing implied timescales (matches
-          the legacy ``eigenvalues[1:]`` convention).
+          stationary eigenvalue $\lambda_0 \approx 1$ when computing implied
+          timescales. When ``center_data=True``, the constant stationary mode is
+          already projected out by mean-centering, so $\lambda_0$ is only skipped
+          if $|\lambda_0| \approx 1$.
     kwargs : dict
         Additional keyword arguments forwarded to :class:`BaseTestPlotter`.
     """
@@ -59,7 +61,8 @@ class TransferOperatorPlotter(BaseTestPlotter):
 
     def _prepare_trajectory(self, arr: Any) -> Optional[np.ndarray]:
         """
-        Convert a collected trajectory tensor or array into a 2-D ``(T, D)`` NumPy array.
+        Convert a collected trajectory tensor or array into a 2-D ``(T, D)`` or
+        3-D ``(N, T, D)`` NumPy array while preserving sequence boundaries.
 
         Parameters
         ----------
@@ -69,7 +72,7 @@ class TransferOperatorPlotter(BaseTestPlotter):
         Returns
         -------
         numpy.ndarray or None
-            2-D NumPy array of shape ``(n_frames, n_features)`` or ``None``.
+            2-D ``(T, D)`` or 3-D ``(N, T, D)`` NumPy array, or ``None``.
         """
         if arr is None:
             return None
@@ -84,10 +87,24 @@ class TransferOperatorPlotter(BaseTestPlotter):
         arr = np.asarray(arr, dtype=np.float64)
         if arr.ndim == 1:
             arr = arr[:, np.newaxis]
-        elif arr.ndim > 2:
-            arr = arr.reshape(-1, arr.shape[-1])
-        if self.center_data:
-            arr = arr - np.mean(arr, axis=0, keepdims=True)
+        elif arr.ndim > 3:
+            arr = arr.reshape(-1, arr.shape[-2], arr.shape[-1])
+
+        if arr.ndim == 2:
+            valid_rows = np.all(np.isfinite(arr), axis=1)
+            arr = arr[valid_rows]
+            if arr.shape[0] == 0:
+                return None
+            if self.center_data:
+                arr = arr - np.mean(arr, axis=0, keepdims=True)
+        else:
+            flat = arr.reshape(-1, arr.shape[-1])
+            finite_mask = np.all(np.isfinite(flat), axis=1)
+            if not np.any(finite_mask):
+                return None
+            if self.center_data:
+                mean_vec = np.mean(flat[finite_mask], axis=0, keepdims=True)
+                arr = arr - mean_vec[np.newaxis, :, :]
         return arr
 
     def _estimate_spectrum(
@@ -100,31 +117,65 @@ class TransferOperatorPlotter(BaseTestPlotter):
         Parameters
         ----------
         trajectory : numpy.ndarray
-            2-D trajectory array of shape ``(T, D)``.
+            2-D ``(T, D)`` or 3-D ``(N, T, D)`` trajectory array.
         lag : int
-            Lag time in frames.
+            Positive lag time in frames.
 
         Returns
         -------
         tuple of (numpy.ndarray, numpy.ndarray, numpy.ndarray)
             - ``eigenvalues``: Complex eigenvalues sorted descending by magnitude.
             - ``eigenvectors``: Corresponding column eigenvectors.
-            - ``its``: Implied timescales in units of trajectory frames.
+            - ``its``: Implied timescales in units of trajectory frames
+              (``np.inf`` for unit eigenvalues, ``np.nan`` for unstable modes
+              with ``|lambda| > 1``, ``0.0`` for zero eigenvalues).
+
+        Raises
+        ------
+        ValueError
+            If ``lag <= 0``.
         """
-        transfer_matrix = calculate_transfer_matrix(trajectory, lag=int(lag))
+        lag_int = int(lag)
+        if lag_int <= 0:
+            self.raise_error(f"'lag' must be a positive integer, got {lag}.")
+
+        transfer_matrix = calculate_transfer_matrix(trajectory, lag=lag_int)
         eigenvalues, eigenvectors = np.linalg.eig(transfer_matrix)
 
         order = np.argsort(np.abs(eigenvalues))[::-1]
         eigenvalues = eigenvalues[order]
         eigenvectors = eigenvectors[:, order]
 
-        evals_for_its = (
-            eigenvalues[1:]
-            if (self.skip_stationary_mode and len(eigenvalues) > 1)
-            else eigenvalues
-        )
-        mags = np.clip(np.abs(evals_for_its), 1e-12, 1.0 - 1e-12)
-        its = -float(lag) / np.log(mags)
+        # When data is mean-centered, the constant stationary mode (lambda=1)
+        # has already been removed; only skip eigenvalues[0] if data is
+        # uncentered or eigenvalues[0] is genuinely a stationary mode (|lambda| ~= 1).
+        drop_leading = False
+        if self.skip_stationary_mode and len(eigenvalues) > 1:
+            if not self.center_data:
+                drop_leading = True
+            elif np.isclose(np.abs(eigenvalues[0]), 1.0, atol=1e-2):
+                drop_leading = True
+
+        evals_for_its = eigenvalues[1:] if drop_leading else eigenvalues
+        mags = np.abs(evals_for_its)
+        its = np.full(len(mags), np.nan, dtype=np.float64)
+        n_unstable = 0
+        for idx, mag in enumerate(mags):
+            if mag > 1.0 + 1e-9:
+                its[idx] = np.nan
+                n_unstable += 1
+            elif mag >= 1.0 - 1e-12:
+                its[idx] = np.inf
+            elif mag <= 1e-12:
+                its[idx] = 0.0
+            else:
+                its[idx] = -float(lag_int) / float(np.log(mag))
+
+        if n_unstable > 0:
+            self.log_warn(
+                f"TransferOperatorPlotter detected {n_unstable} unstable mode(s) "
+                f"with |lambda| > 1 at lag={lag_int}; marked implied timescale as NaN."
+            )
         return eigenvalues, eigenvectors, its
 
     def _plot_eigenvalue_spectrum(self, eigenvalues: np.ndarray) -> None:
@@ -167,7 +218,7 @@ class TransferOperatorPlotter(BaseTestPlotter):
 
     def _plot_implied_timescales(self, its: np.ndarray) -> None:
         """
-        Plot a bar chart of the leading implied relaxation timescales.
+        Plot a bar chart of the leading finite implied relaxation timescales.
 
         Parameters
         ----------
@@ -177,9 +228,13 @@ class TransferOperatorPlotter(BaseTestPlotter):
         n_show = min(int(self.n_modes), len(its))
         if n_show == 0:
             return
+        vals = np.asarray(its[:n_show], dtype=np.float64)
+        finite_mask = np.isfinite(vals)
+        if not np.any(finite_mask):
+            return
         fig, ax = plt.subplots(figsize=(7, 5))
-        modes = np.arange(1, n_show + 1)
-        ax.bar(modes, its[:n_show], color="steelblue", edgecolor="black")
+        modes = np.arange(1, n_show + 1)[finite_mask]
+        ax.bar(modes, vals[finite_mask], color="steelblue", edgecolor="black")
         ax.set_xticks(modes)
         ax.set_xlabel("Relaxation Mode Index")
         ax.set_ylabel("Implied Timescale (frames)")
@@ -189,17 +244,18 @@ class TransferOperatorPlotter(BaseTestPlotter):
         plt.close(fig)
 
     def _plot_its_vs_lags(self, trajectory: np.ndarray, lags: List[int]) -> None:
-        """
+        r"""
         Plot implied relaxation timescales as a function of lag time $\tau$.
 
         Parameters
         ----------
         trajectory : numpy.ndarray
-            2-D trajectory array of shape ``(T, D)``.
+            2-D ``(T, D)`` or 3-D ``(N, T, D)`` trajectory array.
         lags : list of int
             Sequence of lag times to evaluate.
         """
-        valid_lags = [int(l) for l in lags if 0 < int(l) < len(trajectory)]
+        traj_len = trajectory.shape[1] if trajectory.ndim == 3 else trajectory.shape[0]
+        valid_lags = [int(lag_v) for lag_v in lags if 0 < int(lag_v) < traj_len]
         if not valid_lags:
             return
         its_per_lag = []
@@ -253,8 +309,17 @@ class TransferOperatorPlotter(BaseTestPlotter):
         meta : Any
             Accumulated metadata (unused).
         """
+        lag_int = int(self.lag)
+        if lag_int <= 0:
+            self.raise_error(f"'lag' must be a positive integer, got {self.lag}.")
+
         trajectory = self._prepare_trajectory(pred if pred is not None else latent)
-        if trajectory is None or len(trajectory) <= int(self.lag):
+        traj_len = (
+            trajectory.shape[1]
+            if (trajectory is not None and trajectory.ndim == 3)
+            else (trajectory.shape[0] if trajectory is not None else 0)
+        )
+        if trajectory is None or traj_len <= lag_int:
             self.log_warn(
                 "TransferOperatorPlotter: insufficient trajectory frames to estimate "
                 "transfer matrix."
@@ -262,7 +327,7 @@ class TransferOperatorPlotter(BaseTestPlotter):
             return
 
         eigenvalues, eigenvectors, its = self._estimate_spectrum(
-            trajectory, lag=int(self.lag)
+            trajectory, lag=lag_int
         )
 
         self._save_data(eigenvalues, "eigenvalues")

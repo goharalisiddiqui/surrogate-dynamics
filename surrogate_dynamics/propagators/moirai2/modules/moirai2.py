@@ -6,21 +6,23 @@ from huggingface_hub import PyTorchModelHubMixin
 from jaxtyping import Bool, Float, Int
 from torch import nn
 
-from surrogate_dynamics.propagators.moirai2.utils import packed_causal_attention_mask
-from surrogate_dynamics.propagators.moirai2.modules.rmsnorm import RMSNorm
-from surrogate_dynamics.propagators.moirai2.modules.packed_scaler import (
-    PackedNOPScaler, 
-    PackedStdScaler
-)
 from surrogate_dynamics.propagators.moirai2.modules.attn_bias import (
     BinaryAttentionBias,
 )
 from surrogate_dynamics.propagators.moirai2.modules.attn_projection import (
     QueryKeyProjection,
-    RotaryProjection
+    RotaryProjection,
 )
-from surrogate_dynamics.propagators.moirai2.modules.transformer import TransformerEncoder
+from surrogate_dynamics.propagators.moirai2.modules.packed_scaler import (
+    PackedNOPScaler,
+    PackedStdScaler,
+)
+from surrogate_dynamics.propagators.moirai2.modules.rmsnorm import RMSNorm
+from surrogate_dynamics.propagators.moirai2.modules.transformer import (
+    TransformerEncoder,
+)
 from surrogate_dynamics.propagators.moirai2.modules.ts_embed import ResidualBlock
+from surrogate_dynamics.propagators.moirai2.utils import packed_causal_attention_mask
 
 
 class Moirai2Module(
@@ -137,7 +139,7 @@ class Moirai2Module(
         )
         scaled_target = (target - loc) / scale
         input_tokens = torch.cat(
-            [scaled_target, observed_mask.to(torch.float32)], dim=-1
+            [scaled_target, observed_mask.to(dtype=scaled_target.dtype)], dim=-1
         )
         reprs = self.in_proj(input_tokens)
 

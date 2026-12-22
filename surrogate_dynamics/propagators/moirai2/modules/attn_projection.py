@@ -88,8 +88,8 @@ class RotaryProjection(Projection):
         seq_id: Optional[Int[torch.Tensor, "*batch #group #hpg seq"]], # pyright: ignore
     ) -> Float[torch.Tensor, "*batch group hpg seq dim"]: # pyright: ignore
         self._init_freq(max_len=seq_id.max() + 1)
-        rot_cos = self.cos[seq_id]
-        rot_sin = self.sin[seq_id]
+        rot_cos = self.cos[seq_id].to(dtype=x.dtype, device=x.device)
+        rot_sin = self.sin[seq_id].to(dtype=x.dtype, device=x.device)
         return rot_cos * x + rot_sin * self._rotate(x)
 
 

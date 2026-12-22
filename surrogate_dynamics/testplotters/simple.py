@@ -1,9 +1,11 @@
+import os
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 import numpy as np
 import torch
-
 from collective_encoder.testplotters.simple import SimplePlotter
+
 from surrogate_dynamics.utils import get_model_dtype, load_embedding_layer
 
 
@@ -125,7 +127,10 @@ class TimeseriesSimplePlotter(SimplePlotter):
 
     def _load_cached_embedding(self, spec: Any) -> Any:
         """Load and cache an embedding model specification so duplicate paths load once."""
-        cache_key = ("path", str(spec)) if isinstance(spec, str) else ("id", id(spec))
+        if isinstance(spec, (str, Path, os.PathLike)):
+            cache_key: Any = ("path", os.path.abspath(str(spec)))
+        else:
+            cache_key = ("id", id(spec))
         if cache_key not in self._decoded_embedding_cache:
             loaded, _ = load_embedding_layer(self, spec)
             self._decoded_embedding_cache[cache_key] = loaded
@@ -308,7 +313,14 @@ class TimeseriesSimplePlotter(SimplePlotter):
             return np.repeat(sids, target_len // len(sids))
         if len(sids) > target_len and len(sids) % target_len == 0:
             return sids[:: len(sids) // target_len]
-        return sids[:target_len]
+        self.log_warn(
+            f"species_ids length ({len(sids)}) is not an integer multiple/divisor "
+            f"of target length ({target_len}); truncating/padding to match.",
+            once=True,
+        )
+        if len(sids) > target_len:
+            return sids[:target_len]
+        return np.pad(sids, (0, target_len - len(sids)), mode="edge")
 
     def _extract_species_ids(
         self,
@@ -533,9 +545,18 @@ class TimeseriesSimplePlotter(SimplePlotter):
             if isinstance(first_sel_val, int):
                 if len(labels) == 0:
                     return np.empty((0, 0))
-                return np.column_stack(
-                    [self._convert_to_numpy(v).reshape(-1) for v in labels.values()]
-                )
+                blocks = []
+                n_rows = None
+                for v in labels.values():
+                    arr = self._convert_to_numpy(v)
+                    if arr.ndim == 1:
+                        arr = arr[:, np.newaxis]
+                    elif arr.ndim > 2:
+                        arr = arr.reshape(arr.shape[0], -1)
+                    if n_rows is None:
+                        n_rows = arr.shape[0]
+                    blocks.append(arr)
+                return np.concatenate(blocks, axis=1)
         return labels
 
     def _resolve_species_name_map(
@@ -735,11 +756,14 @@ class TimeseriesSimplePlotter(SimplePlotter):
             self.pred_selection = self.decode_selection
 
         raw_sids = self._extract_species_ids(data=data, labels=labels, meta=meta)
-        decoded_pred = (
-            self._decode_predictions(pred, species_ids=raw_sids)
-            if self.pred_selection is not None
-            else pred
-        )
+        self._last_decoded_pred = None
+        self._last_decoded_pred_id = None
+        if self.pred_selection is not None:
+            decoded_pred = self._decode_predictions(pred, species_ids=raw_sids)
+            self._last_decoded_pred = decoded_pred
+            self._last_decoded_pred_id = id(pred)
+        else:
+            decoded_pred = pred
         prepared_labels = self._prepare_labels_for_selection(labels)
         has_decoded_blocks = len(getattr(self, "_resolved_decoded_blocks", [])) > 0
 
@@ -780,13 +804,26 @@ class TimeseriesSimplePlotter(SimplePlotter):
                 parsed_meta = self._parse_selection(
                     self.meta_selection, meta, "meta"
                 )
-                self.vals = {
-                    **parsed_labels,
-                    **parsed_decoded,
-                    **parsed_latent,
-                    **parsed_pred,
-                    **parsed_meta,
-                }
+            except Exception as e:
+                self.log_exception(f"Error occurred while parsing selections: {e}")
+                self.vals = {}
+            else:
+                merged_vals: Dict[str, Any] = {}
+                for group_name, group_dict in (
+                    ("labels_selection", parsed_labels),
+                    ("decoded_values", parsed_decoded),
+                    ("latents_selection", parsed_latent),
+                    ("pred_selection", parsed_pred),
+                    ("meta_selection", parsed_meta),
+                ):
+                    dup = set(merged_vals.keys()) & set(group_dict.keys())
+                    if dup:
+                        self.raise_error(
+                            f"Duplicate variable name(s) {sorted(dup)} across selections "
+                            f"(conflict introduced by '{group_name}')."
+                        )
+                    merged_vals.update(group_dict)
+                self.vals = merged_vals
                 if raw_sids is not None and len(self.vals) > 0:
                     ref_vals = [
                         v for k, v in self.vals.items() if k != "species_id"
@@ -798,8 +835,6 @@ class TimeseriesSimplePlotter(SimplePlotter):
                         )
                 if len(self.vals) > 0:
                     self.plot_vals()
-            except Exception as e:
-                self.log_exception(f"Error occurred while parsing selections: {e}")
         else:
             self.vals = {}
             if raw_sids is not None:

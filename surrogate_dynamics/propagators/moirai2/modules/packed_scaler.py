@@ -45,7 +45,7 @@ class PackedScaler(nn.Module):
         loc, scale = self._get_loc_scale(
             target.double(), observed_mask, sample_id, variate_id
         )
-        return loc.float(), scale.float()
+        return loc.to(dtype=target.dtype), scale.to(dtype=target.dtype)
 
     def _get_loc_scale(
         self,
@@ -88,7 +88,7 @@ class PackedStdScaler(PackedScaler):
     def _get_loc_scale(
         self,
         target: Float[torch.Tensor, "*batch seq_len #dim"], # pyright: ignore
-        observed_mask: Bool[torch.Tensor, "*batch seq_len #dim"], # pyright: ignore 
+        observed_mask: Bool[torch.Tensor, "*batch seq_len #dim"], # pyright: ignore
         sample_id: Int[torch.Tensor, "*batch seq_len"], # pyright: ignore
         variate_id: Int[torch.Tensor, "*batch seq_len"], # pyright: ignore
     ) -> tuple[
@@ -130,7 +130,7 @@ class PackedAbsMeanScaler(PackedScaler):
     def _get_loc_scale(
         self,
         target: Float[torch.Tensor, "*batch seq_len #dim"], # pyright: ignore
-        observed_mask: Bool[torch.Tensor, "*batch seq_len #dim"], # pyright: ignore 
+        observed_mask: Bool[torch.Tensor, "*batch seq_len #dim"], # pyright: ignore
         sample_id: Int[torch.Tensor, "*batch seq_len"], # pyright: ignore
         variate_id: Int[torch.Tensor, "*batch seq_len"], # pyright: ignore
     ) -> tuple[

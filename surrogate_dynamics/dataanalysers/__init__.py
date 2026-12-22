@@ -5,8 +5,8 @@ Inherits from `collective_encoder.dataanalysers.simple.SimpleDataAnalyser` and r
 time-series analysers with the shared `collective_encoder` registry.
 """
 
-import collective_encoder
-from collective_encoder.common.registry import register, lazy_exports
+import collective_encoder  # noqa: F401
+from collective_encoder.common.registry import lazy_exports, register
 
 _BUILTINS = {
     "TIMESERIES": (

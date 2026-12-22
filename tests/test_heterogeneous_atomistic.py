@@ -1,13 +1,14 @@
 import os
-import pytest
-import numpy as np
-import MDAnalysis as mda
-import torch
 
+import MDAnalysis as mda
+import numpy as np
+import pytest
+import torch
 from collective_encoder.common.registry import get_module
 from collective_encoder.datamodules.coordinates_hetro import (
     HeterogeneousCoordinatesDataModule,
 )
+
 from surrogate_dynamics.datamodules.atomistic_trajectory import (
     AtomisticTrajectoryDataModule,
 )

@@ -76,20 +76,28 @@ class GiftEvalReader(HuggingfaceReaderBase):
             top_entries = list(
                 api.list_repo_tree(repo_id, repo_type="dataset")
             )
-            top_paths = {
-                e.path
-                for e in top_entries
-                if not e.path.startswith(".")
-                and not e.path.endswith((".md", ".png"))
-            }
-            top_prefix = self.sub_dataset.split("/")[0]
-            if top_prefix not in top_paths:
-                self.raise_error(
-                    f"Invalid sub_dataset '{self.sub_dataset}' for repository '{repo_id}'. "
-                    f"Available top-level sub-datasets: {sorted(top_paths)}"
-                )
+        except Exception as e:
+            self.log_warn(
+                f"Could not verify sub_dataset '{self.sub_dataset}' online via HfApi ({e}); "
+                "proceeding to load/cache check."
+            )
+            return
 
-            if "/" in self.sub_dataset:
+        top_paths = {
+            e.path
+            for e in top_entries
+            if not e.path.startswith(".")
+            and not e.path.endswith((".md", ".png"))
+        }
+        top_prefix = self.sub_dataset.split("/")[0]
+        if top_prefix not in top_paths:
+            self.raise_error(
+                f"Invalid sub_dataset '{self.sub_dataset}' for repository '{repo_id}'. "
+                f"Available top-level sub-datasets: {sorted(top_paths)}"
+            )
+
+        if "/" in self.sub_dataset:
+            try:
                 sub_entries = list(
                     api.list_repo_tree(
                         repo_id,
@@ -98,26 +106,23 @@ class GiftEvalReader(HuggingfaceReaderBase):
                         recursive=True,
                     )
                 )
-                valid_nested = {
-                    os.path.dirname(e.path)
-                    for e in sub_entries
-                    if e.path.endswith("/dataset_info.json")
-                } | {e.path for e in sub_entries}
-                if self.sub_dataset not in valid_nested:
-                    self.raise_error(
-                        f"Invalid nested sub_dataset '{self.sub_dataset}' in '{repo_id}'. "
-                        f"Available paths under '{top_prefix}': {sorted(valid_nested)}"
-                    )
-        except ValueError:
-            self.raise_error(
-                f"Could not verify sub_dataset '{self.sub_dataset}' online via HfApi; "
-                "please check your internet connection or the Hugging Face Hub status."
-            )
-        except Exception as e:
-            self.log_warn(
-                f"Could not verify sub_dataset '{self.sub_dataset}' online via HfApi ({e}); "
-                "proceeding to load/cache check."
-            )
+            except Exception as e:
+                self.log_warn(
+                    f"Could not verify nested sub_dataset '{self.sub_dataset}' online via HfApi ({e}); "
+                    "proceeding to load/cache check."
+                )
+                return
+
+            valid_nested = {
+                os.path.dirname(e.path)
+                for e in sub_entries
+                if e.path.endswith("/dataset_info.json")
+            } | {e.path for e in sub_entries}
+            if self.sub_dataset not in valid_nested:
+                self.raise_error(
+                    f"Invalid nested sub_dataset '{self.sub_dataset}' in '{repo_id}'. "
+                    f"Available paths under '{top_prefix}': {sorted(valid_nested)}"
+                )
 
     @staticmethod
     def _to_steps_by_features(arr_like: Any) -> np.ndarray:

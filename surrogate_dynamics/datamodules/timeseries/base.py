@@ -1,9 +1,8 @@
-from abc import ABC, abstractmethod
 import random
-from typing import Any, Dict, List, Optional, Tuple
+from abc import ABC, abstractmethod
+from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
-
 from collective_encoder.common.registry import get_module
 from collective_encoder.datamodules.base import BaseDataModule
 from collective_encoder.datasets.resolver import get_dataset_cls_dl
@@ -340,13 +339,36 @@ class TimeseriesDataModule(BaseTimeseriesDataModule):
         """
         return self._resolve_prediction_length()
 
+    def _deduplicate_embedding_models(self) -> None:
+        """
+        Share a single ``embedding_model`` instance across split datasets
+        (``train_data``, ``val_data``, ``test_data``, ``predict_data``) when
+        they were loaded from the same source so ``datamodule.pth`` serializes
+        the encoder weights only once.
+        """
+        seen_by_source: Dict[Any, Any] = {}
+        for attr in ("train_data", "val_data", "test_data", "predict_data"):
+            ds = getattr(self, attr, None)
+            if ds is None or isinstance(ds, list):
+                continue
+            emb = getattr(ds, "embedding_model", None)
+            if emb is None:
+                continue
+            src = getattr(ds, "_embedding_layer_source", None)
+            key = ("source", src) if src is not None else ("type", type(emb))
+            if key in seen_by_source:
+                ds.embedding_model = seen_by_source[key]
+            else:
+                seen_by_source[key] = emb
+
     def _initialize_datareader(self) -> None:
         """
         Instantiate the configured time-series datareader.
         """
         datareader_cls = get_module("datareaders", self.datareader_type)
         args = self.datareader_args.copy()
-        args['n_datapoints'] = self.max_datapoints
+        if self.max_datapoints is not None:
+            args["n_datapoints"] = self.max_datapoints
         self.datareader = datareader_cls(
             args=args,
             **self.get_run_args()
@@ -448,12 +470,12 @@ class TimeseriesDataModule(BaseTimeseriesDataModule):
             self.dataset_args,
             self.datareader,
         )
-        
+
         dps = self.datareader.get_processors()
         for dp in dps:
             dataset_class = dp.get_dataset_wrapper(dataset_class, dataset_args)
             self.log_info(f"Applied processor {dp.__class__.__name__} to dataset class.")
-            
+
 
         if self.train_size > 0:
             self.log_info(

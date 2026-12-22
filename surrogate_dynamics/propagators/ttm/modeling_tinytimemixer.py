@@ -23,7 +23,6 @@ from safetensors.torch import save_file as safetensors_save_file
 
 from .configuration_tinytimemixer import TinyTimeMixerConfig
 
-
 logger = logging.getLogger(__name__)
 
 
@@ -2667,8 +2666,13 @@ class TinyTimeMixerAddFFTPatches(nn.Module):
         raw_input = raw_input[:, : self.seq_len, :]  # [B, S, C]
         B, S, C = raw_input.shape
 
-        # FFT: [B, F, C] where F = S//2 + 1
-        fft = torch.fft.rfft(raw_input, dim=1)
+        # FFT: [B, F, C] where F = S//2 + 1 (torch.fft.rfft requires float32/float64, not bf16/fp16)
+        fft_in = (
+            raw_input.float()
+            if raw_input.dtype in (torch.bfloat16, torch.float16)
+            else raw_input
+        )
+        fft = torch.fft.rfft(fft_in, dim=1)
         mag = fft.abs()  # [B, F, C]
 
         # Keep backward compatibility by default (fft_ignore_dc=False)
@@ -2684,7 +2688,7 @@ class TinyTimeMixerAddFFTPatches(nn.Module):
         if self.use_fft_embedding:
             freq_tokens = self.freq_embedding(topk_indices)
         else:
-            norm_bin_indices = topk_indices.float() / float(self.max_freq_bins)  # [B, C, k]
+            norm_bin_indices = topk_indices.to(dtype=raw_input.dtype) / float(self.max_freq_bins)  # [B, C, k]
             freq_tokens = self.freq_index_mlp(norm_bin_indices.unsqueeze(-1))
 
         if not self.get_one_freq_emb:

@@ -3,12 +3,14 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 import pandas as pd
 import torch
+from collective_encoder.datareaders.base import BaseDataReader
+from collective_encoder.datasets.base import BaseDataset
 from darts import TimeSeries
 from torch.utils.data import DataLoader, Dataset
 
-from collective_encoder.datareaders.base import BaseDataReader
-from collective_encoder.datasets.base import BaseDataset
-from surrogate_dynamics.propagators.moirai2.modules.imputation import CausalMeanImputation
+from surrogate_dynamics.propagators.moirai2.modules.imputation import (
+    CausalMeanImputation,
+)
 
 
 class DartsTimeseriesDataset(Dataset, BaseDataset):
@@ -27,7 +29,7 @@ class DartsTimeseriesDataset(Dataset, BaseDataset):
     Each item returned by :meth:`__getitem__` is a tuple ``(sample_dict, label)`` where:
     - ``sample_dict`` is a dictionary of PyTorch tensors ready for forecasting models:
         * ``"past_target"``: ``FloatTensor`` of shape ``(context_length, target_dim)`` the past target values
-        * ``"past_observed_target"``: ``BoolTensor`` of shape ``(context_length, target_dim)`` 
+        * ``"past_observed_target"``: ``BoolTensor`` of shape ``(context_length, target_dim)``
           indicating observed (non-NaN) values
         * ``"past_is_pad"``: ``BoolTensor`` of shape ``(context_length,)``
           indicating whether each past time step is padding (True) or real data (False)
@@ -54,7 +56,7 @@ class DartsTimeseriesDataset(Dataset, BaseDataset):
           indicating observed (non-NaN) values for the past dynamic covariates
         * ``"static_covariates"``: ``FloatTensor`` (when static covariates are present)
           the static covariate values for the sample, flattened to 1-D
-          
+
     - ``label`` is a 1-D ``FloatTensor`` of shape ``(n_labels,)``.
     """
 
@@ -63,7 +65,8 @@ class DartsTimeseriesDataset(Dataset, BaseDataset):
         "context_length",
         "prediction_length",
     ]
-    _OPTIONAL_ARGS: Dict[str, Any] = {
+    _OPTIONAL_ARGS: Dict[str, Any] = BaseDataset._OPTIONAL_ARGS.copy()
+    _OPTIONAL_ARGS.update({
         "target_components": None,
         "feat_dynamic_real_components": None,
         "past_feat_dynamic_real_components": None,
@@ -78,7 +81,8 @@ class DartsTimeseriesDataset(Dataset, BaseDataset):
         "impute_missing": True,
         "fillna_value": 0.0,
         "sequence_length": None,
-    }
+        "keep_raw_timeseries": False,
+    })
 
     @classmethod
     def _prepare_dataset(
@@ -116,11 +120,22 @@ class DartsTimeseriesDataset(Dataset, BaseDataset):
         **kwargs,
     ):
         """
-        Receives a list of time-series 
+        Initialize ``DartsTimeseriesDataset`` from raw series or ``TimeSeries`` objects.
         """
         Dataset.__init__(self)
         BaseDataset.__init__(self, args=args, **kwargs)
+        self._init_from_datapoints(datapoints=datapoints, labels=labels)
 
+    def _init_from_datapoints(
+        self,
+        datapoints: Union[np.ndarray, Sequence[Union[np.ndarray, TimeSeries]]],
+        labels: Union[np.ndarray, Sequence[np.ndarray]],
+    ) -> None:
+        """
+        Build sample tensors from ``datapoints`` and ``labels`` after
+        :class:`BaseDataset` initialization has populated ``self.*`` attributes.
+        """
+        self._np_dtype = np.float64 if self.dtype == torch.float64 else np.float32
         self._imputer = CausalMeanImputation(value=float(self.fillna_value or 0.0))
 
         raw_series_list = self._identify_input_series(datapoints)
@@ -145,7 +160,6 @@ class DartsTimeseriesDataset(Dataset, BaseDataset):
             self._target_ts_list.append(target_ts)
             self._future_cov_ts_list.append(fut_cov_ts)
             self._past_cov_ts_list.append(past_cov_ts)
-            
 
         if self.context_length < 0 or self.prediction_length < 0:
             self.raise_error(
@@ -184,6 +198,12 @@ class DartsTimeseriesDataset(Dataset, BaseDataset):
             else 0
         )
 
+        if not getattr(self, "keep_raw_timeseries", False):
+            self.timeseries_list = []
+            self._target_ts_list = []
+            self._future_cov_ts_list = []
+            self._past_cov_ts_list = []
+
     # ------------------------------------------------------------------
     # Internal Helpers: Darts TimeSeries Construction & Transforms
     # ------------------------------------------------------------------
@@ -192,7 +212,7 @@ class DartsTimeseriesDataset(Dataset, BaseDataset):
         self, datapoints: Union[np.ndarray, Sequence[Union[np.ndarray, TimeSeries]]]
     ) -> List[Union[np.ndarray, TimeSeries]]:
         """
-        Identify the type of datapoints and return either a list of 
+        Identify the type of datapoints and return either a list of
         :class:`darts.TimeSeries` or a list of 2-D NumPy arrays.
         """
         if isinstance(datapoints, (list, tuple)) and len(datapoints) > 0 and isinstance(
@@ -205,7 +225,7 @@ class DartsTimeseriesDataset(Dataset, BaseDataset):
                 return []
             out: List[np.ndarray] = []
             for item in datapoints:
-                arr = np.asarray(item, dtype=np.float32)
+                arr = np.asarray(item, dtype=self._np_dtype)
                 if arr.ndim == 1:
                     arr = arr[:, np.newaxis]
                 elif arr.ndim != 2:
@@ -215,7 +235,7 @@ class DartsTimeseriesDataset(Dataset, BaseDataset):
                 out.append(arr)
             return out
 
-        arr = np.asarray(datapoints, dtype=np.float32)
+        arr = np.asarray(datapoints, dtype=self._np_dtype)
         if len(arr) == 0:
             return []
         if arr.ndim == 2:
@@ -240,7 +260,7 @@ class DartsTimeseriesDataset(Dataset, BaseDataset):
 
         static_cov_df = None
         if self.static_covariates is not None:
-            sc = np.asarray(self.static_covariates, dtype=np.float32)
+            sc = np.asarray(self.static_covariates, dtype=self._np_dtype)
             if sc.ndim == 1:
                 static_cov_df = pd.DataFrame([sc])
             elif sc.ndim == 2 and sample_idx < len(sc):
@@ -366,7 +386,7 @@ class DartsTimeseriesDataset(Dataset, BaseDataset):
         # 5. Optional relative time index covariate
         if self.add_relative_index:
             n_steps = len(target_ts)
-            rel_vals = np.linspace(0.0, 1.0, num=n_steps, dtype=np.float32)[:, np.newaxis]
+            rel_vals = np.linspace(0.0, 1.0, num=n_steps, dtype=self._np_dtype)[:, np.newaxis]
             if target_ts.has_datetime_index:
                 rel_ts = TimeSeries.from_times_and_values(
                     times=target_ts.time_index,
@@ -388,7 +408,7 @@ class DartsTimeseriesDataset(Dataset, BaseDataset):
         Impute NaN values column-wise using :class:`CausalMeanImputation` when
         ``self.impute_missing`` is enabled; otherwise replace NaNs with ``fillna_value``.
         """
-        out = np.array(arr, dtype=np.float32, copy=True)
+        out = np.array(arr, dtype=self._np_dtype, copy=True)
         if not np.isnan(out).any():
             return out
         if not self.impute_missing:
@@ -430,28 +450,29 @@ class DartsTimeseriesDataset(Dataset, BaseDataset):
         width = ts.width
         ctx_len = self.context_length
         pred_len = self.prediction_length
+        np_dtype = self._np_dtype
 
         if pred_len > 0:
-            split_idx = max(0, min(n_steps - pred_len, ctx_len)) if n_steps > pred_len else n_steps
+            split_idx = max(0, min(n_steps - pred_len, ctx_len))
             past_ts, fut_ts = self._split_darts_ts(ts, split_idx)
         else:
             past_ts, fut_ts = ts, None
 
         past_raw = (
-            past_ts.values(copy=True).astype(np.float32)
+            past_ts.values(copy=True).astype(np_dtype)
             if past_ts is not None
-            else np.empty((0, width), dtype=np.float32)
+            else np.empty((0, width), dtype=np_dtype)
         )
         fut_raw = (
-            fut_ts.values(copy=True).astype(np.float32)
+            fut_ts.values(copy=True).astype(np_dtype)
             if fut_ts is not None
-            else np.empty((0, width), dtype=np.float32)
+            else np.empty((0, width), dtype=np_dtype)
         )
 
         # Prepare past window of length ctx_len (left-pad if shorter, take tail if longer)
         past_is_pad = np.zeros((ctx_len,), dtype=bool)
         if len(past_raw) >= ctx_len:
-            past_window = past_raw[-ctx_len:, :] if ctx_len > 0 else np.empty((0, width), dtype=np.float32)
+            past_window = past_raw[-ctx_len:, :] if ctx_len > 0 else np.empty((0, width), dtype=np_dtype)
             past_obs = ~np.isnan(past_window)
             past_vals = self._impute_array(past_window)
         else:
@@ -462,7 +483,7 @@ class DartsTimeseriesDataset(Dataset, BaseDataset):
             fill_row = (
                 imputed_tail[0:1, :]
                 if len(imputed_tail) > 0
-                else np.full((1, width), float(self.fillna_value or 0.0), dtype=np.float32)
+                else np.full((1, width), float(self.fillna_value or 0.0), dtype=np_dtype)
             )
             pad_vals = np.repeat(fill_row, pad_len, axis=0)
             pad_obs = np.zeros((pad_len, width), dtype=bool)
@@ -472,13 +493,13 @@ class DartsTimeseriesDataset(Dataset, BaseDataset):
         # Prepare future window of length pred_len (right-pad if shorter, take head if longer)
         fut_is_pad = np.zeros((pred_len,), dtype=bool)
         if pred_len == 0:
-            fut_vals = np.empty((0, width), dtype=np.float32)
+            fut_vals = np.empty((0, width), dtype=np_dtype)
             fut_obs = np.empty((0, width), dtype=bool)
         elif len(fut_raw) >= pred_len:
             fut_window = fut_raw[:pred_len, :]
             fut_obs = ~np.isnan(fut_window)
             fut_vals = np.where(fut_obs, fut_window, float(self.fillna_value or 0.0)).astype(
-                np.float32
+                np_dtype
             )
         else:
             pad_len = pred_len - len(fut_raw)
@@ -486,9 +507,9 @@ class DartsTimeseriesDataset(Dataset, BaseDataset):
             obs_head = ~np.isnan(fut_raw)
             clean_head = np.where(
                 obs_head, fut_raw, float(self.fillna_value or 0.0)
-            ).astype(np.float32)
+            ).astype(np_dtype)
             pad_vals = np.full(
-                (pad_len, width), float(self.fillna_value or 0.0), dtype=np.float32
+                (pad_len, width), float(self.fillna_value or 0.0), dtype=np_dtype
             )
             pad_obs = np.zeros((pad_len, width), dtype=bool)
             fut_vals = np.concatenate([clean_head, pad_vals], axis=0)
@@ -568,23 +589,51 @@ class DartsTimeseriesDataset(Dataset, BaseDataset):
     # Darts TimeSeries Accessors
     # ------------------------------------------------------------------
 
+    def _reconstruct_timeseries(self, index: int) -> TimeSeries:
+        """Reconstruct a :class:`darts.TimeSeries` on demand from ``self.samples[index]``."""
+        s = self.samples[index]
+        past = s["past_target"].detach().cpu().numpy()
+        vals = (
+            np.concatenate([past, s["future_target"].detach().cpu().numpy()], axis=0)
+            if "future_target" in s
+            else past
+        )
+        columns = [f"feature_{j}" for j in range(vals.shape[1])]
+        static_cov_df = None
+        if "static_covariates" in s:
+            sc = s["static_covariates"].detach().cpu().numpy().reshape(1, -1)
+            static_cov_df = pd.DataFrame(sc)
+        return TimeSeries.from_values(
+            values=vals,
+            columns=columns,
+            static_covariates=static_cov_df,
+        )
+
     def get_timeseries(self, index: int) -> TimeSeries:
         """
-        Return the underlying :class:`darts.TimeSeries` for sample ``index``.
+        Return the underlying :class:`darts.TimeSeries` for sample ``index``,
+        reconstructing it on demand when ``keep_raw_timeseries=False``.
         """
-        return self.timeseries_list[index]
+        if self.timeseries_list:
+            return self.timeseries_list[index]
+        return self._reconstruct_timeseries(index)
 
     def get_target_timeseries(self, index: int) -> TimeSeries:
         """
-        Return the processed target :class:`darts.TimeSeries` for sample ``index``.
+        Return the processed target :class:`darts.TimeSeries` for sample ``index``,
+        reconstructing it on demand when ``keep_raw_timeseries=False``.
         """
-        return self._target_ts_list[index]
+        if self._target_ts_list:
+            return self._target_ts_list[index]
+        return self._reconstruct_timeseries(index)
 
     def get_all_timeseries(self) -> List[TimeSeries]:
         """
         Return all underlying :class:`darts.TimeSeries` instances in this dataset.
         """
-        return list(self.timeseries_list)
+        if self.timeseries_list:
+            return list(self.timeseries_list)
+        return [self._reconstruct_timeseries(i) for i in range(len(self.samples))]
 
     def get_feature_dims(self) -> Dict[str, int]:
         """
@@ -625,7 +674,7 @@ class DartsTimeseriesDataset(Dataset, BaseDataset):
             else:
                 series_arrays.append(past)
 
-        labels_array = np.array([l.detach().cpu().numpy() for l in self.labels])
+        labels_array = np.array([lbl.detach().cpu().numpy() for lbl in self.labels])
         return np.stack(series_arrays, axis=0), labels_array
 
     def get_norm_data(self) -> np.ndarray:

@@ -1,8 +1,6 @@
-from typing import Optional
 
-import numpy as np
 import torch
-from jaxtyping import Bool, Float, Int
+from jaxtyping import Bool, Int
 
 
 def packed_attention_mask(

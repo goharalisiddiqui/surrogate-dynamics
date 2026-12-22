@@ -3,11 +3,10 @@ from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
-from datasets import Dataset, IterableDataset, load_dataset, load_from_disk
-
 from collective_encoder.common.registry import get_module
 from collective_encoder.datalabelers.base import BaseLabeler
 from collective_encoder.datareaders.base import BaseDataReader
+from datasets import Dataset, IterableDataset, load_dataset, load_from_disk
 
 
 class HuggingfaceReaderBase(BaseDataReader, ABC):
@@ -265,25 +264,35 @@ class HuggingfaceReaderBase(BaseDataReader, ABC):
 
     def read(
         self,
-        labeler_type: str = None,
-        labeler_args: dict = None,
+        indices: Optional[List[Union[List[int], np.ndarray]]] = None,
+        labeler_type: Optional[str] = "DUMMY",
+        labeler_args: Optional[Dict[str, Any]] = None,
         **kwargs,
     ):
         """
         Read the trajectory data and compute labels for the given indices.
         """
         return self.read_trajectory(
-            indices=kwargs.get("indices", []),
+            indices=indices if indices is not None else kwargs.get("indices", []),
             labeler_type=labeler_type,
             labeler_args=labeler_args or {},
         )
+
+    def release_memory(self) -> None:
+        """
+        Release cached in-memory Hugging Face dataset arrays after data splits
+        have been extracted to reduce peak memory and serialized artifact size.
+        """
+        self.hf_dataset = None
+        self.raw_data = {}
+        self.data = None
 
     def read_trajectory(
         self,
         indices: List[Union[List[int], np.ndarray]],
         labeler_type: Optional[str] = "DUMMY",
         labeler_args: Optional[Dict[str, Any]] = None,
-    ) -> Tuple[Tuple[np.ndarray, ...], Tuple[np.ndarray, ...], Tuple[List[int], ...]]:
+    ) -> Tuple[Tuple[np.ndarray, ...], Tuple[np.ndarray, ...]]:
         """
         Read requested datapoint splits and compute corresponding labels.
         """
@@ -306,21 +315,20 @@ class HuggingfaceReaderBase(BaseDataReader, ABC):
             prepared_indices.append(processed_seq)
 
         trajs, labels = (), ()
-        for idx, seq_indices in enumerate(prepared_indices):
+        for split_idx, seq_indices in enumerate(prepared_indices):
+            valid_indices: List[int] = []
+            failed_split: List[int] = []
             if len(seq_indices) == 0:
                 traj_split = np.empty(
                     (0, self.n_steps, self.n_features), dtype=self.data.dtype
                 )
                 label_split = np.empty((0, len(self.label_list)), dtype=np.float32)
-                failed_split: List[int] = []
             else:
-                valid_indices = []
-                failed_split = []
-                for idx in seq_indices:
-                    if 0 <= int(idx) < self.n_frames:
-                        valid_indices.append(int(idx))
+                for frame_idx in seq_indices:
+                    if 0 <= int(frame_idx) < self.n_frames:
+                        valid_indices.append(int(frame_idx))
                     else:
-                        failed_split.append(int(idx))
+                        failed_split.append(int(frame_idx))
 
                 if len(valid_indices) > 0:
                     traj_split = self.data[valid_indices]
@@ -334,10 +342,10 @@ class HuggingfaceReaderBase(BaseDataReader, ABC):
                     )
 
             self._validate_traj_length(
-                indices=seq_indices, 
-                read_indices=valid_indices, 
+                indices=seq_indices,
+                read_indices=valid_indices,
                 failed_indices=failed_split,
-                idx = idx,
+                idx=split_idx,
             )
 
             for processor in self.processors:
@@ -351,6 +359,6 @@ class HuggingfaceReaderBase(BaseDataReader, ABC):
         self.log_msg(
             f"Finished reading Hugging Face dataset. "
             f"Split shapes: {[t.shape for t in trajs]}, "
-            f"label shapes: {[l.shape for l in labels]}."
+            f"label shapes: {[lbl.shape for lbl in labels]}."
         )
         return trajs, labels

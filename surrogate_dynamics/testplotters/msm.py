@@ -2,13 +2,17 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import matplotlib.pyplot as plt
 import numpy as np
+from collective_encoder.utils import compute_mfpt_matrix
 from matplotlib import cm
 from scipy.optimize import linear_sum_assignment, minimize
 from sklearn.neighbors import KernelDensity
 
-from collective_encoder.utils import compute_mfpt_matrix
 from surrogate_dynamics.testplotters.simple import TimeseriesSimplePlotter
-from surrogate_dynamics.utils import periodic_average, periodic_norm_distance
+from surrogate_dynamics.utils import (
+    periodic_average,
+    periodic_distance,
+    periodic_norm_distance,
+)
 
 ALA2_MINIMA_POSITIONS = np.array([
     [-1.3144, -0.3401],
@@ -87,6 +91,7 @@ class MSMPlotter(TimeseriesSimplePlotter):
         "lag": 1,
         "reference_minima": "ALA2",
         "n_minima_compare": 3,
+        "random_seed": None,
     })
 
     def __init__(self, args: Optional[Dict[str, Any]] = None, **kwargs) -> None:
@@ -149,6 +154,10 @@ class MSMPlotter(TimeseriesSimplePlotter):
         """
         Fit a 2-D Gaussian Kernel Density Estimator on ``(x, y)`` samples.
 
+        When ``self.periodic`` is ``True``, wraps coordinates into ``[-pi, pi)``
+        and tiles them across the 3x3 periodic image neighborhood so density and
+        gradients are continuous across the ``-pi / +pi`` branch cuts.
+
         Parameters
         ----------
         x : numpy.ndarray
@@ -162,6 +171,18 @@ class MSMPlotter(TimeseriesSimplePlotter):
             Fitted 2-D Gaussian KDE instance.
         """
         coords = np.stack([x.reshape(-1), y.reshape(-1)], axis=-1)
+        if self.periodic:
+            two_pi = 2.0 * np.pi
+            coords = ((coords + np.pi) % two_pi) - np.pi
+            shifts = [
+                np.array([dx, dy], dtype=np.float64)
+                for dx in (-two_pi, 0.0, two_pi)
+                for dy in (-two_pi, 0.0, two_pi)
+            ]
+            tiled = np.concatenate([coords + s for s in shifts], axis=0)
+            return KernelDensity(kernel="gaussian", bandwidth=float(self.kde_sigma)).fit(
+                tiled
+            )
         return KernelDensity(kernel="gaussian", bandwidth=float(self.kde_sigma)).fit(
             coords
         )
@@ -255,11 +276,12 @@ class MSMPlotter(TimeseriesSimplePlotter):
             return float(-kde.score_samples(pt.reshape(1, -1))[0])
 
         (x_min, x_max), (y_min, y_max) = bounds
+        rng = np.random.default_rng(self.random_seed)
         raw_points: List[np.ndarray] = []
         for _ in range(int(self.n_BFGS_runs)):
             x0 = np.array([
-                np.random.uniform(x_min, x_max),
-                np.random.uniform(y_min, y_max),
+                rng.uniform(x_min, x_max),
+                rng.uniform(y_min, y_max),
             ])
             res = minimize(objective, x0, method="BFGS")
             if res.success:
@@ -386,6 +408,70 @@ class MSMPlotter(TimeseriesSimplePlotter):
             return [{"name": f"{keys[0]}_{keys[1]}", "x": keys[0], "y": keys[1]}]
         return []
 
+    def _compute_msm_matrices(
+        self, traj_2d: np.ndarray, msm_centers: np.ndarray, lag: int
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Compute transition counts, transition probability matrix, and MFPT matrix.
+
+        Uses periodic minimum-image Voronoi assignment when ``self.periodic`` is
+        ``True`` so trajectories crossing ``-pi / +pi`` are assigned to the true
+        nearest state on the torus; delegates to :func:`compute_mfpt_matrix`
+        otherwise.
+
+        Parameters
+        ----------
+        traj_2d : numpy.ndarray
+            2-D trajectory array of shape ``(T, 2)``.
+        msm_centers : numpy.ndarray
+            State center coordinates of shape ``(K, 2)``.
+        lag : int
+            Positive lag time in frames.
+
+        Returns
+        -------
+        tuple of (numpy.ndarray, numpy.ndarray, numpy.ndarray)
+            ``(transition_counts, transition_matrix, mfpt_matrix)``.
+        """
+        if not self.periodic:
+            return compute_mfpt_matrix(traj_2d, msm_centers, lag=int(lag))
+
+        n_states = len(msm_centers)
+        lag_time = int(lag)
+        # Minimum-image periodic distances from each frame to each center: (T, K, 2)
+        disp = periodic_distance(
+            traj_2d[:, np.newaxis, :], msm_centers[np.newaxis, :, :], period=2.0 * np.pi
+        )
+        sq_dists = np.sum(disp**2, axis=-1)
+        state_assignments = np.argmin(sq_dists, axis=1)
+
+        transition_counts = np.zeros((n_states, n_states), dtype=np.float64)
+        if len(state_assignments) > lag_time:
+            src = state_assignments[:-lag_time]
+            dst = state_assignments[lag_time:]
+            np.add.at(transition_counts, (src, dst), 1.0)
+
+        row_sums = transition_counts.sum(axis=1)
+        safe_sums = np.where(row_sums > 0.0, row_sums, 1.0)
+        transition_matrix = transition_counts / safe_sums[:, np.newaxis]
+
+        mfpt_matrix = np.zeros((n_states, n_states), dtype=np.float64)
+        for j in range(n_states):
+            A = np.eye(n_states, dtype=np.float64) - transition_matrix
+            A[j, :] = 0.0
+            A[j, j] = 1.0
+            b = np.ones(n_states, dtype=np.float64)
+            b[j] = 0.0
+            try:
+                tau = np.linalg.solve(A, b)
+            except np.linalg.LinAlgError:
+                tau = np.linalg.pinv(A) @ b
+            mfpt_matrix[:, j] = tau
+
+        np.fill_diagonal(mfpt_matrix, 0.0)
+        mfpt_matrix = np.where(np.isfinite(mfpt_matrix), mfpt_matrix, np.inf)
+        return transition_counts, transition_matrix, mfpt_matrix
+
     def _run_msm_for_pair(
         self, x_vals: np.ndarray, y_vals: np.ndarray, suffix: str = ""
     ) -> None:
@@ -403,6 +489,17 @@ class MSMPlotter(TimeseriesSimplePlotter):
             Filename/metric suffix when multiple coordinate pairs are evaluated.
         """
         tag_suffix = f"_{suffix}" if suffix else ""
+        x_flat = np.asarray(x_vals, dtype=np.float64).reshape(-1)
+        y_flat = np.asarray(y_vals, dtype=np.float64).reshape(-1)
+        finite_mask = np.isfinite(x_flat) & np.isfinite(y_flat)
+        x_vals = x_flat[finite_mask]
+        y_vals = y_flat[finite_mask]
+        if x_vals.size == 0:
+            self.log_warn(
+                f"MSMPlotter: no finite samples available{tag_suffix}; skipping."
+            )
+            return
+
         self._save_data(x_vals, f"x{tag_suffix}")
         self._save_data(y_vals, f"y{tag_suffix}")
 
@@ -448,21 +545,27 @@ class MSMPlotter(TimeseriesSimplePlotter):
         plt.close(fig)
 
         msm_centers = min_points
-        if self.ref_minima_array is not None and len(min_points) > 0:
-            n_comp = min(int(self.n_minima_compare), len(min_points))
-            correct_minima, _, dists = self._match_reference_minima(
-                minima_model=min_points,
-                minima_ref=self.ref_minima_array[:n_comp],
-            )
-            n_correct = len(correct_minima)
-            recall = float(n_correct) / float(n_comp) if n_comp > 0 else 0.0
-            mean_dist = float(np.mean(dists)) if len(dists) > 0 else float("nan")
+        if self.ref_minima_array is not None:
+            n_ref_comp = min(int(self.n_minima_compare), len(self.ref_minima_array))
+            if len(min_points) > 0 and n_ref_comp > 0:
+                correct_minima, _, dists = self._match_reference_minima(
+                    minima_model=min_points,
+                    minima_ref=self.ref_minima_array[:n_ref_comp],
+                )
+                n_correct = len(correct_minima)
+                recall = float(n_correct) / float(n_ref_comp)
+                mean_dist = float(np.mean(dists)) if len(dists) > 0 else float("nan")
+            else:
+                correct_minima = np.empty((0, 2), dtype=np.float64)
+                n_correct = 0
+                recall = 0.0
+                mean_dist = float("nan")
 
             self.set_metric(f"n_minima_matched{tag_suffix}", n_correct)
             self.set_metric(f"minima_recall{tag_suffix}", recall)
             self.set_metric(f"minima_mean_dist{tag_suffix}", mean_dist)
             self.log_info(
-                f"MSM minima matching{tag_suffix}: {n_correct}/{n_comp} within "
+                f"MSM minima matching{tag_suffix}: {n_correct}/{n_ref_comp} within "
                 f"{self.minima_tolerance} (mean dist={mean_dist:.4f})"
             )
             if len(correct_minima) > 1:
@@ -470,8 +573,8 @@ class MSMPlotter(TimeseriesSimplePlotter):
 
         if len(msm_centers) > 1:
             traj_2d = np.stack([x_vals.reshape(-1), y_vals.reshape(-1)], axis=-1)
-            transition_counts, transition_matrix, mfpt_matrix = compute_mfpt_matrix(
-                traj_2d, msm_centers, lag=int(self.lag)
+            transition_counts, transition_matrix, mfpt_matrix = (
+                self._compute_msm_matrices(traj_2d, msm_centers, lag=int(self.lag))
             )
             self._save_data(transition_counts, f"transition_counts{tag_suffix}")
             self._save_data(transition_matrix, f"transition_matrix{tag_suffix}")

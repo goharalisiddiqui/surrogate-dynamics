@@ -1,10 +1,55 @@
-from typing import Any, Dict, Optional, Union
+import os
+from typing import Any, Dict, Optional, Tuple, Union
 
 import numpy as np
 import torch
+from collective_encoder.common.config_check import validate_required_fields
 from darts.utils.likelihood_models import GaussianLikelihood
 
-from collective_encoder.common.config_check import validate_required_fields
+_NPY_CACHE: Dict[Tuple[str, float], np.ndarray] = {}
+
+
+def _load_npy_cached(path: str, label: str = "Data") -> np.ndarray:
+    """
+    Load a 1-D NumPy array from ``path`` with in-memory caching keyed by
+    ``(abspath, mtime)``.
+
+    Parameters
+    ----------
+    path : str
+        Path to a ``.npy`` file.
+    label : str, default "Data"
+        Human-readable label used in error messages.
+
+    Returns
+    -------
+    np.ndarray
+        Loaded 1-D NumPy array.
+
+    Raises
+    ------
+    ValueError
+        If the file does not exist or the loaded array is not 1-D.
+    """
+    abs_path = os.path.abspath(str(path))
+    try:
+        mtime = os.path.getmtime(abs_path)
+    except OSError as exc:
+        raise ValueError(f"{label} file not found at {path}") from exc
+
+    cache_key = (abs_path, mtime)
+    arr = _NPY_CACHE.get(cache_key)
+    if arr is None:
+        try:
+            arr = np.asarray(np.load(abs_path))
+        except FileNotFoundError as exc:
+            raise ValueError(f"{label} file not found at {path}") from exc
+        if arr.ndim != 1:
+            raise ValueError(
+                f"{label} array at {path} must be 1-D, got shape {arr.shape}"
+            )
+        _NPY_CACHE[cache_key] = arr
+    return arr
 
 
 def fixed_variance(
@@ -30,11 +75,13 @@ def fixed_variance(
     Raises
     ------
     ValueError
-        If ``"variance"`` is missing from ``args``.
+        If ``"variance"`` is missing from ``args`` or is negative.
     """
     if args is None or "variance" not in args:
         raise ValueError("Missing 'variance' key in noise_args for fixed_variance")
     variance = float(args["variance"])
+    if variance < 0.0:
+        raise ValueError(f"'variance' must be non-negative, got {variance}")
     std = torch.as_tensor(variance, device=mu.device, dtype=mu.dtype).sqrt()
     return torch.normal(mu, std.expand_as(mu))
 
@@ -59,9 +106,16 @@ def scaled_variance(
     -------
     torch.Tensor
         Sampled tensor of the same shape, device, and dtype as ``mu``.
+
+    Raises
+    ------
+    ValueError
+        If ``scale_factor`` is negative.
     """
     validate_required_fields(args or {}, ["scale_factor"])
     scale_factor = float(args["scale_factor"])
+    if scale_factor < 0.0:
+        raise ValueError(f"'scale_factor' must be non-negative, got {scale_factor}")
     return torch.normal(mu, sigma * scale_factor)
 
 
@@ -90,26 +144,24 @@ def variance_by_dimension_mean(
     Raises
     ------
     ValueError
-        If the file is missing or its shape does not match ``mu.shape[-1]``.
+        If the file is missing, ``scale_factor`` is negative, or its shape does
+        not match ``mu.shape[-1]``.
     """
     validate_required_fields(args or {}, ["mu_data_file"])
     mu_data_file = args["mu_data_file"]
     scale_factor = float(args.get("scale_factor", 1.0))
+    if scale_factor < 0.0:
+        raise ValueError(f"'scale_factor' must be non-negative, got {scale_factor}")
 
-    try:
-        mu_data = np.load(mu_data_file)
-    except FileNotFoundError:
-        raise ValueError(f"Mu data file not found at {mu_data_file}")
-
+    mu_data = _load_npy_cached(mu_data_file, label="Mu data")
     if mu_data.shape[0] != mu.shape[-1]:
         raise ValueError(
             f"Mu data shape {mu_data.shape} does not match model output shape {mu.shape}"
         )
 
-    mu_data = mu_data * scale_factor
-    mu_data = np.clip(mu_data, a_min=1e-6, a_max=None)  # Ensure mean is positive
+    mu_scaled = np.clip(mu_data * scale_factor, a_min=1e-6, a_max=None)
     sig = torch.sqrt(
-        torch.from_numpy(mu_data).to(device=mu.device, dtype=mu.dtype)
+        torch.from_numpy(mu_scaled.copy()).to(device=mu.device, dtype=mu.dtype)
     )
 
     return torch.normal(mu, sig)
@@ -120,7 +172,8 @@ def variance_by_dimension_sample(
 ) -> torch.Tensor:
     """
     Sample from a Gaussian distribution using per-dimension variances drawn from a
-    normal distribution parameterized by ``mu_data_file`` and ``var_data_file``.
+    normal distribution parameterized by ``mu_data_file`` (mean variance) and
+    ``var_data_file`` (variance of the per-dimension variance).
 
     Parameters
     ----------
@@ -140,21 +193,22 @@ def variance_by_dimension_sample(
     Raises
     ------
     ValueError
-        If either file is missing or its shape does not match ``mu.shape[-1]``.
+        If either file is missing, ``scale_factor`` is negative, or its shape
+        does not match ``mu.shape[-1]``.
     """
     validate_required_fields(args or {}, ["mu_data_file", "var_data_file"])
     mu_data_file = args["mu_data_file"]
     var_data_file = args["var_data_file"]
     scale_factor = float(args.get("scale_factor", 1.0))
-    try:
-        mu_data = np.load(mu_data_file)
-        var_data = np.load(var_data_file)
-    except FileNotFoundError as e:
-        raise ValueError(f"Data file not found: {e.filename}")
+    if scale_factor < 0.0:
+        raise ValueError(f"'scale_factor' must be non-negative, got {scale_factor}")
+
+    mu_data = _load_npy_cached(mu_data_file, label="Mu data")
+    var_data = _load_npy_cached(var_data_file, label="Variance data")
 
     if var_data.shape != mu_data.shape:
         raise ValueError(
-            f"Variance data shape {var_data.shape} does not match model output shape {mu.shape}"
+            f"Variance data shape {var_data.shape} does not match mu data shape {mu_data.shape}"
         )
 
     if mu_data.shape[0] != mu.shape[-1]:
@@ -162,7 +216,10 @@ def variance_by_dimension_sample(
             f"Mu data shape {mu_data.shape} does not match model output shape {mu.shape}"
         )
 
-    var = np.random.normal(mu_data, var_data) * scale_factor
+    # var_data stores the variance of the per-dimension variance (var_of_var);
+    # np.random.normal expects standard deviation (scale = sqrt(var_of_var)).
+    std_of_var = np.sqrt(np.clip(var_data, 0.0, None))
+    var = np.random.normal(mu_data, std_of_var) * scale_factor
     var = np.clip(var, a_min=1e-6, a_max=None)  # Ensure variance is positive
     sig = torch.sqrt(
         torch.from_numpy(var).to(device=mu.device, dtype=mu.dtype)

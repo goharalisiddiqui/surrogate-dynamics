@@ -1,18 +1,14 @@
-import warnings
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Tuple, Union
 
 import numpy as np
 import torch
-
-from collective_encoder import TENSOR_PRECISION
 from collective_encoder.datamodules.coordinates_hetro import (
     HeterogeneousCoordinatesDataModule,
 )
+
 from surrogate_dynamics.datamodules.atomistic_trajectory import (
     AtomisticTrajectoryDataModule,
 )
-
-warnings.filterwarnings("ignore")
 
 
 class HeterogeneousAtomisticTrajectoryDataModule(
@@ -54,17 +50,38 @@ class HeterogeneousAtomisticTrajectoryDataModule(
     }
     _COMPATIBLE_DATASETS = ["ATOMISTIC_DARTS", "BONDGRAPH"]
 
-    def _inject_chunk_processor_to_config(self, dr_cfg: Dict[str, Any]) -> None:
+    def _inject_chunk_processor_to_config(
+        self, dr_cfg: Dict[str, Any]
+    ) -> Dict[str, Any]:
         """
-        Ensure the datareader configuration contains a ``CHUNK`` processor
+        Return a copy of the datareader configuration with a ``CHUNK`` processor
         matching ``self.sequence_length``.
 
         Parameters
         ----------
         dr_cfg : dict
-            Datareader configuration dictionary.
+            Datareader configuration dictionary (either nested with a
+            ``"datareader_args"`` key or a flat datareader argument dictionary).
+
+        Returns
+        -------
+        dict
+            Updated shallow copy of ``dr_cfg`` with the ``CHUNK`` processor
+            configured.
         """
-        dr_args = dr_cfg.setdefault("datareader_args", {})
+        cfg_copy = dict(dr_cfg)
+        if "datareader_args" in cfg_copy and isinstance(
+            cfg_copy["datareader_args"], dict
+        ):
+            dr_args = dict(cfg_copy["datareader_args"])
+            cfg_copy["datareader_args"] = dr_args
+        elif "datareader_type" in cfg_copy or "type" in cfg_copy:
+            dr_args = dict(cfg_copy.get("datareader_args") or {})
+            cfg_copy["datareader_args"] = dr_args
+        else:
+            # Flat datareader argument dictionary (no nested datareader_args key)
+            dr_args = cfg_copy
+
         raw_processors = dr_args.get("processors") or []
         processors: List[Dict[str, Any]] = [
             {"type": p["type"], "args": dict(p.get("args") or {})}
@@ -73,17 +90,16 @@ class HeterogeneousAtomisticTrajectoryDataModule(
 
         injected = False
         for proc in processors:
-            if proc["type"] in ("CHUNK", "COARSE_GRAIN"):
-                existing_len = proc["args"].get("sequence_length") or proc["args"].get(
-                    "chunk_length"
-                )
+            if proc["type"] == "CHUNK":
+                existing_len = proc["args"].get("chunk_length")
+                if existing_len is None:
+                    existing_len = proc["args"].get("sequence_length")
                 if existing_len is not None and existing_len != self.sequence_length:
                     self.raise_error(
-                        f"Processor '{proc['type']}' has sequence_length={existing_len}, "
+                        f"Processor 'CHUNK' has chunk_length={existing_len}, "
                         f"which conflicts with DataModule sequence_length={self.sequence_length}."
                     )
                 proc["args"]["chunk_length"] = self.sequence_length
-                proc["args"]["sequence_length"] = self.sequence_length
                 injected = True
                 break
 
@@ -97,6 +113,7 @@ class HeterogeneousAtomisticTrajectoryDataModule(
             )
 
         dr_args["processors"] = processors
+        return cfg_copy
 
     def _initialize_datareaders(self) -> None:
         """
@@ -108,11 +125,13 @@ class HeterogeneousAtomisticTrajectoryDataModule(
         raw_readers = getattr(self, "datareaders_configs", None)
         if raw_readers is None:
             raw_readers = self.args.get("datareaders", [])
-        self.datareaders_configs = raw_readers
 
-        for dr_cfg in self.datareaders_configs:
-            if isinstance(dr_cfg, dict):
-                self._inject_chunk_processor_to_config(dr_cfg)
+        self.datareaders_configs = [
+            self._inject_chunk_processor_to_config(dr_cfg)
+            if isinstance(dr_cfg, dict)
+            else dr_cfg
+            for dr_cfg in raw_readers
+        ]
 
         super()._initialize_datareaders()
 
@@ -191,7 +210,9 @@ class HeterogeneousAtomisticTrajectoryDataModule(
                         )
                         else 1
                     )
-                    flat_dict_labels[k] = torch.zeros((0, w), dtype=TENSOR_PRECISION)
+                    flat_dict_labels[k] = torch.zeros(
+                        (0, w), dtype=torch.get_default_dtype()
+                    )
             return flat_structures, flat_dict_labels
 
         chunked_labels: List[List[np.ndarray]] = []
@@ -214,7 +235,7 @@ class HeterogeneousAtomisticTrajectoryDataModule(
             chunked_labels = [chunked_labels[p] for p in perm]
 
         flat_structures = [s for chunk in chunked_structures for s in chunk]
-        flat_labels = [l for chunk in chunked_labels for l in chunk]
+        flat_labels = [lbl for chunk in chunked_labels for lbl in chunk]
         return flat_structures, flat_labels
 
 

@@ -1,11 +1,18 @@
+import sys
 from abc import ABC, abstractmethod
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Union
 
 import torch
-
+from collective_encoder.common.registry import get_module
 from collective_encoder.models.neural_nets.base import CENetBase
+from darts.utils.likelihood_models import QuantileRegression
+from tqdm import tqdm
+
 from surrogate_dynamics.datamodules.timeseries.base import BaseTimeseriesDataModule
-from surrogate_dynamics.likelihoods.resolver import likelihood_resolver
+from surrogate_dynamics.likelihoods.resolver import (
+    _find_likelihood_class,
+    likelihood_resolver,
+)
 
 
 class AutoregressivePropagatorBase(CENetBase, ABC):
@@ -43,6 +50,185 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
         super().__init__(args=args, **kwargs)
         self._inference_settings = dict(self.inference_settings or {})
         self._rollout_context: Optional[torch.Tensor] = None
+        self._in_validation: bool = False
+
+    def _set_propagator_metrics(self, metrics: Dict[str, Any]) -> None:
+        """
+        Configure ``self.metrics`` and ``self.test_metrics`` for a propagator,
+        replacing :class:`CEModelBase`'s default autoencoder ``mae`` metric while
+        preserving any user-configured ``extra_test_metrics``.
+
+        Parameters
+        ----------
+        metrics : dict of str to callable
+            Propagator metric mapping (e.g., ``{"mae_prop": self.metric_mae_prop}``).
+        """
+        self.metrics = dict(metrics)
+        extra_names = {
+            m["name"]
+            for m in (getattr(self, "extra_test_metrics", None) or [])
+            if isinstance(m, dict) and "name" in m
+        }
+        preserved_extras = {
+            k: v
+            for k, v in getattr(self, "test_metrics", {}).items()
+            if k in extra_names
+        }
+        self.test_metrics = {**self.metrics, **preserved_extras}
+
+    def _validate_prediction_type(self) -> None:
+        """
+        Validate that ``self.prediction_type`` is a supported forecasting mode
+        and normalize it to lowercase.
+
+        Raises
+        ------
+        ValueError
+            If ``self.prediction_type`` is not a recognized autoregressive or
+            teacher-forced mode string.
+        """
+        pred_type = str(self.prediction_type).strip().lower()
+        valid = self._AUTOREGRESSIVE_TYPES + self._TEACHER_FORCED_TYPES
+        if pred_type not in valid:
+            self.raise_error(
+                f"Invalid prediction_type='{self.prediction_type}'. "
+                f"Expected one of {valid}."
+            )
+        self.prediction_type = pred_type
+
+    @staticmethod
+    def _is_quantile_likelihood_spec(
+        likelihood: Union[str, Dict[str, Any], Any],
+    ) -> bool:
+        """
+        Determine whether a likelihood specification resolves to
+        :class:`~darts.utils.likelihood_models.QuantileRegression`.
+
+        Parameters
+        ----------
+        likelihood : str, dict, or object
+            Likelihood identifier, specification dictionary, or instance.
+
+        Returns
+        -------
+        bool
+            ``True`` if ``likelihood`` is or resolves to a ``QuantileRegression`` subclass.
+        """
+        if likelihood is None:
+            return False
+        if isinstance(likelihood, QuantileRegression):
+            return True
+        name: Optional[str] = None
+        if isinstance(likelihood, str):
+            name = likelihood
+        elif isinstance(likelihood, dict):
+            name = (
+                likelihood.get("type")
+                or likelihood.get("name")
+                or likelihood.get("likelihood")
+            )
+        if not name:
+            return False
+        try:
+            cls = _find_likelihood_class(str(name))
+            return issubclass(cls, QuantileRegression)
+        except Exception:
+            return False
+
+    def _resolve_future_target(
+        self,
+        output: torch.Tensor,
+        labels: Optional[torch.Tensor],
+        meta: Dict[str, Any],
+    ) -> torch.Tensor:
+        """
+        Extract the ground-truth future target tensor matching ``output``'s
+        device and dtype.
+
+        Parameters
+        ----------
+        output : torch.Tensor
+            Predicted tensor of shape ``(batch_size, prediction_length, target_dim)``.
+        labels : torch.Tensor, optional
+            Fallback label tensor.
+        meta : dict of str to Any
+            Forward metadata dictionary containing ``"future_target"``.
+
+        Returns
+        -------
+        torch.Tensor
+            Ground-truth future target tensor matching ``output``.
+
+        Raises
+        ------
+        ValueError
+            If neither ``meta["future_target"]`` nor matching ``labels`` is available.
+        """
+        future_target = meta.get("future_target")
+        if future_target is not None:
+            return future_target.to(device=output.device, dtype=output.dtype)
+        if labels is not None and labels.numel() == output.numel():
+            return labels.to(device=output.device, dtype=output.dtype).view_as(output)
+        self.raise_error(
+            f"{type(self).__name__} requires 'future_target' in the input batch or "
+            "matching target labels to compute loss and metrics."
+        )
+
+    def _get_train_params(self):
+        """Return trainable parameters from propagator and any ``nn.Module`` losses."""
+        params = list(p for p in self.parameters() if p.requires_grad)
+        seen = {id(p) for p in params}
+        for loss in getattr(self, "losses", {}).values():
+            if hasattr(loss, "parameters"):
+                for p in loss.parameters():
+                    if p.requires_grad and id(p) not in seen:
+                        params.append(p)
+                        seen.add(id(p))
+        return params
+
+    def _get_param_groups(self):
+        """Partition trainable parameters into decayed and no-decay AdamW groups.
+
+        Safely handles bound-method loss entries (which do not expose ``.parameters()``).
+        """
+        decay_params = []
+        no_decay_params = []
+        seen = set()
+
+        def _classify(name: str, param: torch.nn.Parameter) -> None:
+            if not param.requires_grad or id(param) in seen:
+                return
+            seen.add(id(param))
+            if param.ndim < 2 or name.endswith(".bias") or "norm" in name.lower():
+                no_decay_params.append(param)
+            else:
+                decay_params.append(param)
+
+        for name, param in self.named_parameters():
+            _classify(name, param)
+        for loss_name, loss in getattr(self, "losses", {}).items():
+            if hasattr(loss, "named_parameters"):
+                for name, param in loss.named_parameters():
+                    _classify(f"{loss_name}.{name}", param)
+            elif hasattr(loss, "parameters"):
+                for idx, param in enumerate(loss.parameters()):
+                    _classify(f"{loss_name}.p{idx}", param)
+
+        groups = []
+        if decay_params:
+            groups.append({"params": decay_params, "weight_decay": float(self.weight_decay)})
+        if no_decay_params:
+            groups.append({"params": no_decay_params, "weight_decay": 0.0})
+        return groups or [{"params": self._get_train_params(), "weight_decay": 0.0}]
+
+    def get_latent(self, data: Any) -> torch.Tensor:
+        """Return the past-target context representation for a batch."""
+        if isinstance(data, dict) and "past_target" in data:
+            return data["past_target"]
+        if isinstance(data, torch.Tensor):
+            return data[:, : self.get_context_length(), :]
+        _, latent, _ = self.forward(data)
+        return latent
 
     @abstractmethod
     def get_context_length(self) -> int:
@@ -265,6 +451,222 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
                     f"model prediction_length ({model_pred_len}) during '{stage}'."
                 )
 
+    def on_validation_epoch_start(self) -> None:
+        """Mark validation stage active and reset autoregressive rollout context."""
+        self._in_validation = True
+        self._rollout_context = None
+
+    def on_validation_epoch_end(self) -> None:
+        """Mark validation stage complete and reset autoregressive rollout context."""
+        self._in_validation = False
+        self._rollout_context = None
+
+    def _prepare_plot_meta(self, meta: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Optional hook for subclasses to transform ``meta`` before passing it to
+        test plotters (e.g., denormalizing ``future_target`` when ``normIn=True``).
+
+        Parameters
+        ----------
+        meta : dict of str to Any
+            Forward metadata dictionary.
+
+        Returns
+        -------
+        dict of str to Any
+            Metadata dictionary forwarded to test plotters.
+        """
+        return meta
+
+    def _reshape_future_labels(
+        self,
+        labels: Any,
+        context_len: int,
+        pred_steps: int,
+        n_labels: int,
+    ) -> Any:
+        """
+        Slice and flatten future-horizon labels from sequence-shaped tensors or
+        multi-column label dictionaries into frame-level tensors aligned with
+        flattened ``(batch_size * pred_steps, ...)`` predictions.
+
+        Parameters
+        ----------
+        labels : torch.Tensor, dict, or Any
+            Batch labels (either a tensor or a mapping of label names to tensors).
+        context_len : int
+            Input context window length.
+        pred_steps : int
+            Number of forecast steps per sequence.
+        n_labels : int
+            Number of scalar label names (used for flat tensor labels).
+
+        Returns
+        -------
+        Any
+            Frame-aligned labels in the same container type as ``labels``.
+        """
+        seq_len = int(context_len + pred_steps)
+
+        if isinstance(labels, dict):
+            formatted: Dict[Any, Any] = {}
+            for key, val in labels.items():
+                if not isinstance(val, torch.Tensor):
+                    formatted[key] = val
+                    continue
+                if val.ndim == 3 and val.shape[1] >= seq_len:
+                    fut = val[:, context_len:seq_len, :]
+                    formatted[key] = fut.reshape(-1, val.shape[-1])
+                elif val.ndim == 2 and seq_len > 0 and val.shape[1] == seq_len:
+                    fut = val[:, context_len:seq_len]
+                    formatted[key] = fut.reshape(-1)
+                elif val.ndim == 2 and seq_len > 0 and val.shape[1] % seq_len == 0:
+                    width = val.shape[1] // seq_len
+                    fut = val.reshape(val.shape[0], seq_len, width)[
+                        :, context_len:seq_len, :
+                    ]
+                    formatted[key] = fut.reshape(-1, width)
+                elif val.ndim == 2 and pred_steps > 0 and val.shape[1] == pred_steps:
+                    formatted[key] = val.reshape(-1)
+                elif (
+                    val.ndim == 2
+                    and pred_steps > 0
+                    and val.shape[1] % pred_steps == 0
+                ):
+                    width = val.shape[1] // pred_steps
+                    formatted[key] = val.reshape(-1, width)
+                else:
+                    formatted[key] = val
+            return formatted
+
+        if isinstance(labels, torch.Tensor) and n_labels > 0:
+            batch_size = labels.shape[0]
+            if labels.ndim == 3 and labels.shape[1] >= seq_len:
+                future_labels = labels[:, context_len:seq_len, :]
+                return future_labels.reshape(-1, future_labels.shape[-1])
+            if labels.ndim == 2 and labels.shape[1] == seq_len * n_labels:
+                labels_3d = labels.reshape(batch_size, seq_len, n_labels)
+                future_labels = labels_3d[:, context_len:seq_len, :]
+                return future_labels.reshape(-1, n_labels)
+            if labels.ndim == 2 and labels.shape[1] == pred_steps * n_labels:
+                return labels.reshape(-1, n_labels)
+        return labels
+
+    def _plot_test_start(self) -> None:
+        """
+        Initialize test plotters prior to evaluation and reset rollout state.
+
+        Automatically injects ``embedding_model`` and ``datamodule`` from the
+        active DataModule when required or accepted by a configured test plotter.
+        """
+        self._rollout_context = None
+        dm = self._resolve_datamodule()
+        if (
+            self._is_autoregressive()
+            and dm is not None
+            and getattr(dm, "sequential", True) is False
+        ):
+            self.log_warn(
+                f"Autoregressive rollout (prediction_type='{self.prediction_type}') is "
+                "running on a DataModule with sequential=False: rollout predictions are "
+                "generated continuously from the first context window, so frame-wise "
+                "test_mae_prop is compared against non-sequential windows."
+            )
+        ds = (
+            dm.get_any_dataset()
+            if (dm is not None and hasattr(dm, "get_any_dataset"))
+            else None
+        )
+        dm_embedding_model = (
+            getattr(ds, "embedding_model", None) or getattr(ds, "embedding_layer", None)
+            if ds is not None
+            else None
+        )
+
+        updated_plotters = []
+        for name, args in self.test_plotters:
+            plotter_args = (args or {}).copy()
+            try:
+                plotter_cls = get_module("testplotters", name)
+                required_args = getattr(plotter_cls, "_REQUIRED_ARGS", [])
+                optional_args = getattr(plotter_cls, "_OPTIONAL_ARGS", {})
+                if (
+                    "embedding_model" in required_args
+                    and plotter_args.get("embedding_model") is None
+                    and dm_embedding_model is not None
+                ):
+                    plotter_args["embedding_model"] = dm_embedding_model
+                if (
+                    ("datamodule" in required_args or "datamodule" in optional_args)
+                    and plotter_args.get("datamodule") is None
+                    and dm is not None
+                ):
+                    plotter_args["datamodule"] = dm
+            except Exception:
+                pass
+            updated_plotters.append((name, plotter_args))
+
+        self.test_plotters = updated_plotters
+        super()._plot_test_start()
+
+    def _plot_test_batch(
+        self,
+        inp: Any,
+        latent: torch.Tensor,
+        output: torch.Tensor,
+        labels: Any,
+        meta: Dict[str, Any],
+        datamodule: Any = None,
+    ) -> None:
+        """
+        Format sequence predictions, latents, and future horizon labels into 2-D
+        frame-level tensors before forwarding to test plotters.
+
+        Parameters
+        ----------
+        inp : Any
+            Batch of input data.
+        latent : torch.Tensor
+            Context sequence tensor of shape ``(batch_size, context_length, target_dim)``.
+        output : torch.Tensor
+            Prediction tensor of shape ``(batch_size, pred_steps, target_dim)``.
+        labels : torch.Tensor or dict
+            Per-sequence ground-truth labels.
+        meta : dict of str to Any
+            Batch metadata dictionary from :meth:`forward`.
+        datamodule : Any, optional
+            Explicit datamodule instance.
+        """
+        dm = self._resolve_datamodule(datamodule)
+        label_names = dm.get_label_names() if dm is not None else []
+        n_labels = len(label_names)
+        context_len = int(self.get_context_length())
+        pred_steps = (
+            int(output.shape[1])
+            if (isinstance(output, torch.Tensor) and output.ndim == 3)
+            else int(self.get_prediction_length())
+        )
+
+        labels = self._reshape_future_labels(
+            labels=labels,
+            context_len=context_len,
+            pred_steps=pred_steps,
+            n_labels=n_labels,
+        )
+
+        if isinstance(output, torch.Tensor) and output.ndim == 3:
+            output = output.reshape(-1, output.shape[-1])
+        if isinstance(latent, torch.Tensor) and latent.ndim == 3:
+            latent = latent.reshape(-1, latent.shape[-1])
+
+        plot_meta = self._prepare_plot_meta(meta)
+        super()._plot_test_batch(inp, latent, output, labels, plot_meta, datamodule=dm)
+
+    def _plot_test_finish(self) -> None:
+        """Finalize test plotters and reset autoregressive rollout state."""
+        self._rollout_context = None
+        super()._plot_test_finish()
+
     def on_fit_start(self) -> None:
         """
         Validate DataModule context and prediction lengths at the start of fitting.
@@ -298,6 +700,7 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
         n_steps: int,
         on_chunk: Optional[Callable[[torch.Tensor], None]] = None,
         include_warmup: bool = False,
+        show_progress: Optional[bool] = None,
         **step_kwargs,
     ) -> torch.Tensor:
         """
@@ -316,6 +719,9 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
         include_warmup : bool, default False
             Whether to prepend the ``context_length`` warmup steps to the returned
             trajectory and pass them to ``on_chunk``.
+        show_progress : bool, optional
+            Whether to display a ``tqdm`` progress bar over generated steps.
+            Defaults to ``bool(getattr(self, "verbose", True))``.
         **step_kwargs
             Additional keyword arguments passed to :meth:`_rollout_step`.
 
@@ -344,12 +750,14 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
                 f"Warmup length ({warmup.shape[1]}) is shorter than required context length ({context_len})"
             )
 
-        device = (
-            next(self.parameters()).device
-            if list(self.parameters())
-            else warmup.device
+        first_param = next(self.parameters(), None)
+        device = first_param.device if first_param is not None else warmup.device
+        target_dtype = (
+            first_param.dtype
+            if (first_param is not None and first_param.is_floating_point())
+            else warmup.dtype
         )
-        warmup = warmup[:, -context_len:, :].to(device=device)
+        warmup = warmup[:, -context_len:, :].to(device=device, dtype=target_dtype)
 
         # Normalize context if normIn is enabled
         cur_context = self.normalize(warmup)
@@ -361,33 +769,63 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
             if on_chunk is not None:
                 on_chunk(warmup)
 
+        if n_steps == 0:
+            if include_warmup:
+                return warmup.detach().cpu().squeeze(0)
+            return torch.empty(
+                (0, warmup.shape[-1]), dtype=warmup.dtype, device=torch.device("cpu")
+            )
+
         total_generated = 0
+        use_pbar = (
+            bool(getattr(self, "verbose", True))
+            if show_progress is None
+            else bool(show_progress)
+        )
 
-        while total_generated < n_steps:
-            input_window = cur_context[:, -context_len:, :]
-            raw = self._rollout_step(input_window, **step_kwargs)
-            step_sample = self._sample_next(raw)
+        with tqdm(
+            total=int(n_steps),
+            desc="Autoregressive rollout",
+            unit="step",
+            disable=not use_pbar,
+            dynamic_ncols=True,
+            mininterval=1.0,
+            file=sys.stdout,
+        ) as pbar:
+            while total_generated < n_steps:
+                input_window = cur_context[:, -context_len:, :]
+                raw = self._rollout_step(input_window, **step_kwargs)
+                step_sample = self._sample_next(raw)
 
-            # Ensure 3D (batch, time, dim)
-            if step_sample.ndim == 2:
-                step_sample = step_sample.unsqueeze(1)
+                # Ensure 3D (batch, time, dim) and match context device/dtype
+                if step_sample.ndim == 2:
+                    step_sample = step_sample.unsqueeze(1)
+                if step_sample.shape[1] <= 0:
+                    self.raise_error(
+                        "Autoregressive rollout step produced 0 timesteps; "
+                        "verify prediction_length > 0."
+                    )
+                step_sample = step_sample.to(
+                    device=cur_context.device, dtype=cur_context.dtype
+                )
 
-            # Slide normalized context window
-            cur_context = torch.cat([cur_context, step_sample], dim=1)[
-                :, -context_len:, :
-            ]
+                # Slide normalized context window
+                cur_context = torch.cat([cur_context, step_sample], dim=1)[
+                    :, -context_len:, :
+                ]
 
-            # Denormalize step for output
-            step_denorm = self.denormalize(step_sample)
+                # Denormalize step for output
+                step_denorm = self.denormalize(step_sample)
 
-            steps_to_take = min(step_denorm.shape[1], n_steps - total_generated)
-            step_chunk = step_denorm[:, :steps_to_take, :]
-            collected_steps.append(step_chunk.detach().cpu())
+                steps_to_take = min(step_denorm.shape[1], n_steps - total_generated)
+                step_chunk = step_denorm[:, :steps_to_take, :]
+                collected_steps.append(step_chunk.detach().cpu())
 
-            if on_chunk is not None:
-                on_chunk(step_chunk)
+                if on_chunk is not None:
+                    on_chunk(step_chunk)
 
-            total_generated += steps_to_take
+                total_generated += steps_to_take
+                pbar.update(steps_to_take)
 
         trajectory = torch.cat(collected_steps, dim=1).squeeze(0)
         return trajectory

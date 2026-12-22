@@ -1,4 +1,6 @@
 import inspect
+import os
+import weakref
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -6,12 +8,15 @@ import ase
 import numpy as np
 import torch
 import torch.nn as nn
-from darts import TimeSeries
-
 from collective_encoder.common.registry import get_module
 from collective_encoder.datareaders.base import BaseDataReader
 from collective_encoder.datasets.base import BaseDataset
 from collective_encoder.datasets.resolver import get_dataset_cls_dl
+from darts import TimeSeries
+from torch.utils.data import Dataset
+from torch_geometric.data import Data as PyGData
+from torch_geometric.loader import DataLoader as PyGDataLoader
+from tqdm import tqdm
 
 from surrogate_dynamics.datasets.darts_timeseries import DartsTimeseriesDataset
 from surrogate_dynamics.utils import (
@@ -80,6 +85,10 @@ class AtomisticDarts(DartsTimeseriesDataset):
         "network_type": None,
         "species_covariate_encoding": "scalar",
         "num_species": None,
+        "embed_batch_size": 512,
+        "embed_num_workers": 4,
+        "embed_device": "auto",
+        "keep_feature_dataset": False,
     }
 
     def __init_subclass__(cls, **kwargs):
@@ -141,6 +150,10 @@ class AtomisticDarts(DartsTimeseriesDataset):
 
         return super()._prepare_dataset(prepared_args, datareader)
 
+    _EMBEDDING_CACHE: "weakref.WeakValueDictionary[str, nn.Module]" = (
+        weakref.WeakValueDictionary()
+    )
+
     def __init__(
         self,
         structures: Optional[List[ase.Atoms]] = None,
@@ -151,9 +164,16 @@ class AtomisticDarts(DartsTimeseriesDataset):
         ] = None,
         **kwargs,
     ):
+        Dataset.__init__(self)
         BaseDataset.__init__(self, args=args, **kwargs)
+        self._np_dtype = np.float64 if self.dtype == torch.float64 else np.float32
         self.dict_label_slices: Dict[str, Tuple[int, int]] = {}
         self.dict_label_total_width: int = 0
+        self._embedding_layer_source: Optional[str] = (
+            os.path.abspath(str(self.embedding_layer))
+            if isinstance(self.embedding_layer, (str, Path, os.PathLike))
+            else None
+        )
 
         if labels is None:
             labels = []
@@ -168,6 +188,8 @@ class AtomisticDarts(DartsTimeseriesDataset):
             embedded_frames = self._embed_dataset(
                 self.feature_dataset_instance, self.embedding_model
             )
+            if not getattr(self, "keep_feature_dataset", False):
+                self.feature_dataset_instance = None
             datapoints, grouped_labels = self._reshape_sequences(
                 embedded_frames, labels
             )
@@ -197,24 +219,17 @@ class AtomisticDarts(DartsTimeseriesDataset):
                 "Either 'structures' or 'datapoints' must be provided to AtomisticDarts."
             )
 
-        parent_args = dict(self.args)
         if species_ids and any(sid is not None for sid in species_ids):
             sid_col = self._encode_species_static_covariates(species_ids)
             if self.static_covariates is None:
                 self.static_covariates = sid_col
             else:
-                existing_sc = np.asarray(self.static_covariates, dtype=np.float32)
+                existing_sc = np.asarray(self.static_covariates, dtype=self._np_dtype)
                 if existing_sc.ndim == 1:
                     existing_sc = np.repeat(existing_sc[np.newaxis, :], len(sid_col), axis=0)
                 self.static_covariates = np.concatenate([existing_sc, sid_col], axis=-1)
-            parent_args["static_covariates"] = self.static_covariates
 
-        super().__init__(
-            datapoints=datapoints,
-            labels=grouped_labels,
-            args=parent_args,
-            **kwargs,
-        )
+        self._init_from_datapoints(datapoints=datapoints, labels=grouped_labels)
 
         if species_ids:
             for idx, sid in enumerate(species_ids):
@@ -302,7 +317,7 @@ class AtomisticDarts(DartsTimeseriesDataset):
 
         f_args = dict(self.feature_dataset_args or {})
         init_params = inspect.signature(feature_dataset_cls.__init__).parameters
-        
+
         if 'precompute_graphs' in feature_dataset_cls._OPTIONAL_ARGS:
             f_args.setdefault('precompute_graphs', False)
 
@@ -362,9 +377,9 @@ class AtomisticDarts(DartsTimeseriesDataset):
         """
         Resolve ``embedding_layer`` into an evaluated :class:`torch.nn.Module`.
         Defaults to :class:`torch.nn.Flatten` when ``embedding_layer`` is ``None``.
-        If a directory path is provided, loads the model checkpoint using the same
-        resolution logic as ``collective_encoder.ce_run_base.load_model`` and marks
-        it to use ``get_latent()`` for embedding.
+        Reuses an already-loaded module from a weak-reference cache when the same
+        filesystem path is loaded across train/val/test/predict splits so
+        ``datamodule.pth`` deduplicates the weights.
 
         Parameters
         ----------
@@ -376,9 +391,22 @@ class AtomisticDarts(DartsTimeseriesDataset):
         torch.nn.Module
             Resolved model in evaluation mode with frozen parameters.
         """
+        cache_key: Optional[str] = None
+        if isinstance(embedding_layer, (str, Path, os.PathLike)):
+            cache_key = os.path.abspath(str(embedding_layer))
+            cached = self._EMBEDDING_CACHE.get(cache_key)
+            if cached is not None:
+                self._use_get_latent = hasattr(cached, "get_latent")
+                return cached
+
         model, self._use_get_latent = load_embedding_layer(
             self, embedding_layer, feature_dataset=self.feature_dataset
         )
+        if cache_key is not None:
+            try:
+                self._EMBEDDING_CACHE[cache_key] = model
+            except TypeError:
+                pass
         return model
 
     def _get_model_dtype(self, model: nn.Module) -> torch.dtype:
@@ -438,71 +466,294 @@ class AtomisticDarts(DartsTimeseriesDataset):
             out = torch.as_tensor(out, dtype=self.dtype)
         return out.detach().cpu().reshape(-1)
 
+    def _resolve_embed_device(self) -> torch.device:
+        """
+        Resolve the target torch device for :meth:`_embed_dataset`.
+
+        Returns
+        -------
+        torch.device
+            ``cuda`` when ``embed_device == 'auto'`` and CUDA is available,
+            ``cpu`` otherwise, or the explicitly requested device.
+        """
+        raw = str(getattr(self, "embed_device", "auto") or "auto").strip().lower()
+        if raw == "auto":
+            return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        return torch.device(raw)
+
+    def _run_model_encode(self, model: nn.Module, batch_input: Any) -> torch.Tensor:
+        """
+        Run ``model`` on a batched tensor or PyG ``Batch`` and return the latent tensor.
+
+        Parameters
+        ----------
+        model : torch.nn.Module
+            Frozen embedding model in eval mode.
+        batch_input : torch.Tensor or torch_geometric.data.Batch
+            Batched features or graphs on the same device as ``model``.
+
+        Returns
+        -------
+        torch.Tensor
+            Output embedding tensor.
+        """
+        if isinstance(batch_input, torch.Tensor):
+            if getattr(self, "_use_get_latent", False):
+                try:
+                    out = model.get_latent(batch_input)
+                except RuntimeError:
+                    out = model.get_latent(batch_input.flatten(start_dim=1))
+            elif hasattr(model, "_encode"):
+                out = model._encode(batch_input)
+            else:
+                try:
+                    out = model(batch_input)
+                except RuntimeError:
+                    out = model(batch_input.flatten(start_dim=1))
+        else:
+            if getattr(self, "_use_get_latent", False):
+                out = model.get_latent(batch_input)
+            elif hasattr(model, "_encode"):
+                out = model._encode(batch_input)
+            else:
+                out = model(batch_input)
+
+        if isinstance(out, (tuple, list)):
+            out = out[0]
+        if not isinstance(out, torch.Tensor):
+            out = torch.as_tensor(out, dtype=self.dtype)
+        return out
+
+    def _embed_pyg_dataset(
+        self,
+        feature_ds: BaseDataset,
+        model: nn.Module,
+        model_dtype: torch.dtype,
+        target_device: torch.device,
+        batch_size: int,
+        num_workers: int,
+    ) -> np.ndarray:
+        """
+        Encode a PyG graph dataset in parallel batches using
+        :class:`torch_geometric.loader.DataLoader`.
+
+        Parameters
+        ----------
+        feature_ds : BaseDataset
+            Graph dataset returning :class:`torch_geometric.data.Data` items.
+        model : torch.nn.Module
+            Embedding model already placed on ``target_device``.
+        model_dtype : torch.dtype
+            Expected floating-point dtype of ``model``.
+        target_device : torch.device
+            Execution device (``cuda`` or ``cpu``).
+        batch_size : int
+            Number of graphs per batch.
+        num_workers : int
+            DataLoader worker count for parallel graph construction.
+
+        Returns
+        -------
+        numpy.ndarray
+            Float32 embedding matrix of shape ``(len(feature_ds), embedding_dim)``.
+        """
+        n_frames = len(feature_ds)
+        eff_workers = int(num_workers) if n_frames >= batch_size else 0
+        try:
+            loader = PyGDataLoader(
+                feature_ds,
+                batch_size=batch_size,
+                shuffle=False,
+                num_workers=eff_workers,
+            )
+            iterator = iter(loader)
+            first_batch = next(iterator)
+        except Exception:
+            if eff_workers > 0:
+                loader = PyGDataLoader(
+                    feature_ds,
+                    batch_size=batch_size,
+                    shuffle=False,
+                    num_workers=0,
+                )
+                iterator = iter(loader)
+                first_batch = next(iterator)
+            else:
+                raise
+
+        np_dtype = self._np_dtype
+
+        def _cast_and_encode(batch_obj: Any) -> np.ndarray:
+            b = batch_obj[0] if isinstance(batch_obj, (tuple, list)) else batch_obj
+            for key in b.keys():
+                val = b[key]
+                if (
+                    isinstance(val, torch.Tensor)
+                    and val.is_floating_point()
+                    and val.dtype != model_dtype
+                ):
+                    b[key] = val.to(dtype=model_dtype)
+            b = b.to(target_device)
+            out = self._run_model_encode(model, b)
+            return out.detach().cpu().numpy().astype(np_dtype, copy=False)
+
+        first_emb = _cast_and_encode(first_batch)
+        if first_emb.ndim == 1:
+            first_emb = first_emb.reshape(1, -1)
+        n_first = first_emb.shape[0]
+        emb_dim = int(np.prod(first_emb.shape[1:]))
+        result = np.empty((n_frames, emb_dim), dtype=np_dtype)
+        result[:n_first] = first_emb.reshape(n_first, emb_dim)
+        offset = n_first
+
+        total_batches = (n_frames + batch_size - 1) // batch_size
+        pbar = tqdm(
+            iterator,
+            total=max(0, total_batches - 1),
+            desc=f"Embedding graphs ({target_device.type}, bs={batch_size})",
+            disable=not getattr(self, "verbose", True),
+            dynamic_ncols=True,
+        )
+        for batch_obj in pbar:
+            emb = _cast_and_encode(batch_obj)
+            bs_cur = emb.shape[0]
+            result[offset : offset + bs_cur] = emb.reshape(bs_cur, emb_dim)
+            offset += bs_cur
+
+        if offset != n_frames:
+            raise RuntimeError(
+                f"Batched PyG embedding produced {offset} rows, expected {n_frames}."
+            )
+        return result
+
     def _embed_dataset(
         self, feature_ds: BaseDataset, model: nn.Module
     ) -> np.ndarray:
         """
-        Pass all frames from ``feature_ds`` through ``model`` and return a 2-D NumPy
-        array of shape ``(total_frames, embedding_dim)``.
+        Pass all frames from ``feature_ds`` through ``model`` using batched,
+        multi-worker, device-accelerated inference and return a 2-D float32
+        NumPy array of shape ``(total_frames, embedding_dim)``.
+
+        Parameters
+        ----------
+        feature_ds : BaseDataset
+            Inner coordinate/graph feature dataset.
+        model : torch.nn.Module
+            Frozen embedding model in evaluation mode.
+
+        Returns
+        -------
+        numpy.ndarray
+            Embedded frame array of shape ``(total_frames, embedding_dim)``.
         """
+        np_dtype = self._np_dtype
         n_frames = len(feature_ds)
         if n_frames == 0:
-            return np.empty((0, 0), dtype=np.float32)
+            return np.empty((0, 0), dtype=np_dtype)
 
         model_dtype = self._get_model_dtype(model)
+        batch_size = max(1, int(getattr(self, "embed_batch_size", 512) or 512))
+        num_workers = max(0, int(getattr(self, "embed_num_workers", 4) or 0))
+        target_device = self._resolve_embed_device()
 
-        with torch.no_grad():
-            first_item = feature_ds[0]
-            first_feat = first_item[0] if isinstance(first_item, tuple) else first_item
+        first_param = next(model.parameters(), None)
+        orig_device = (
+            first_param.device if first_param is not None else torch.device("cpu")
+        )
 
-            # Fast batch path for tensor-based feature datasets
-            if isinstance(first_feat, (torch.Tensor, np.ndarray)):
-                all_feats = []
-                for i in range(n_frames):
-                    item = feature_ds[i]
-                    f = item[0] if isinstance(item, tuple) else item
-                    t = (
-                        f
-                        if isinstance(f, torch.Tensor)
-                        else torch.as_tensor(f, dtype=model_dtype)
-                    )
-                    if t.is_floating_point() and t.dtype != model_dtype:
-                        t = t.to(dtype=model_dtype)
-                    all_feats.append(t)
-                batch_tensor = torch.stack(all_feats, dim=0)
-                try:
-                    if getattr(self, "_use_get_latent", False):
-                        try:
-                            out = model.get_latent(batch_tensor)
-                        except RuntimeError:
-                            out = model.get_latent(batch_tensor.flatten(start_dim=1))
-                    elif hasattr(model, "_encode"):
-                        out = model._encode(batch_tensor)
-                    else:
-                        try:
-                            out = model(batch_tensor)
-                        except RuntimeError:
-                            out = model(batch_tensor.flatten(start_dim=1))
-                    if isinstance(out, (tuple, list)):
-                        out = out[0]
-                    if isinstance(out, torch.Tensor) and out.shape[0] == n_frames:
-                        return (
-                            out.detach()
-                            .cpu()
-                            .reshape(n_frames, -1)
-                            .numpy()
-                            .astype(np.float32)
+        self.log_info(
+            f"Embedding {n_frames} frames with {type(model).__name__} "
+            f"(device={target_device}, batch_size={batch_size}, num_workers={num_workers})..."
+        )
+
+        model.to(target_device)
+        try:
+            with torch.inference_mode():
+                first_item = feature_ds[0]
+                first_feat = (
+                    first_item[0] if isinstance(first_item, tuple) else first_item
+                )
+
+                # Fast batched path for tensor/NumPy feature datasets
+                if isinstance(first_feat, (torch.Tensor, np.ndarray)):
+                    try:
+                        result: Optional[np.ndarray] = None
+                        offset = 0
+                        for start in tqdm(
+                            range(0, n_frames, batch_size),
+                            desc=f"Embedding frames ({target_device.type}, bs={batch_size})",
+                            disable=not getattr(self, "verbose", True),
+                            dynamic_ncols=True,
+                        ):
+                            end = min(start + batch_size, n_frames)
+                            chunk_feats = []
+                            for i in range(start, end):
+                                item = feature_ds[i]
+                                f = item[0] if isinstance(item, tuple) else item
+                                t = (
+                                    f
+                                    if isinstance(f, torch.Tensor)
+                                    else torch.as_tensor(f, dtype=model_dtype)
+                                )
+                                if t.is_floating_point() and t.dtype != model_dtype:
+                                    t = t.to(dtype=model_dtype)
+                                chunk_feats.append(t)
+                            batch_tensor = torch.stack(chunk_feats, dim=0).to(
+                                target_device
+                            )
+                            out = self._run_model_encode(model, batch_tensor)
+                            emb_np = (
+                                out.detach()
+                                .cpu()
+                                .reshape(end - start, -1)
+                                .numpy()
+                                .astype(np_dtype, copy=False)
+                            )
+                            if result is None:
+                                result = np.empty(
+                                    (n_frames, emb_np.shape[1]), dtype=np_dtype
+                                )
+                            result[offset : offset + emb_np.shape[0]] = emb_np
+                            offset += emb_np.shape[0]
+                        if result is not None and offset == n_frames:
+                            return result
+                    except Exception as exc:
+                        self.log_warn(
+                            f"Batched tensor embedding failed ({exc}); falling back to "
+                            "sequential per-frame CPU embedding."
                         )
-                except Exception:
-                    pass
 
-            # Per-frame fallback (e.g. for PyG Data objects or per-sample encoders)
-            encoded_list = [
-                self._encode_single_item(model, feature_ds[i]).numpy()
-                for i in range(n_frames)
-            ]
+                # Fast batched multi-worker path for PyG graph feature datasets
+                if isinstance(first_feat, PyGData):
+                    try:
+                        return self._embed_pyg_dataset(
+                            feature_ds=feature_ds,
+                            model=model,
+                            model_dtype=model_dtype,
+                            target_device=target_device,
+                            batch_size=batch_size,
+                            num_workers=num_workers,
+                        )
+                    except Exception as exc:
+                        self.log_warn(
+                            f"Batched PyG embedding failed ({exc}); falling back to "
+                            "sequential per-frame CPU embedding."
+                        )
 
-        return np.stack(encoded_list, axis=0).astype(np.float32)
+                # Per-frame fallback on original device
+                model.to(orig_device)
+                encoded_list = [
+                    self._encode_single_item(model, feature_ds[i]).numpy()
+                    for i in tqdm(
+                        range(n_frames),
+                        desc="Embedding frames (sequential)",
+                        disable=not getattr(self, "verbose", True),
+                        dynamic_ncols=True,
+                    )
+                ]
+                return np.stack(encoded_list, axis=0).astype(np_dtype)
+        finally:
+            model.to(orig_device)
 
     def _get_effective_sequence_length(self) -> int:
         """
@@ -531,8 +782,9 @@ class AtomisticDarts(DartsTimeseriesDataset):
                 f"Effective sequence_length must be positive, got {seq_len}."
             )
 
+        np_dtype = self._np_dtype
         if total_frames == 0:
-            return np.empty((0, seq_len, 0), dtype=np.float32), []
+            return np.empty((0, seq_len, 0), dtype=np_dtype), []
 
         if total_frames % seq_len != 0:
             self.raise_error(
@@ -564,23 +816,23 @@ class AtomisticDarts(DartsTimeseriesDataset):
                     width = int(arr.shape[1])
                     slices[str(k)] = (col_offset, col_offset + width)
                     col_offset += width
-                    cols.append(arr.astype(np.float32))
+                    cols.append(arr.astype(np_dtype))
                 self.dict_label_slices = slices
                 self.dict_label_total_width = col_offset
                 labels = np.concatenate(cols, axis=1) if len(cols) > 1 else cols[0]
 
         if labels is None or len(labels) == 0:
             grouped_labels: List[np.ndarray] = [
-                np.empty((0,), dtype=np.float32) for _ in range(n_sequences)
+                np.empty((0,), dtype=np_dtype) for _ in range(n_sequences)
             ]
         elif len(labels) == total_frames and seq_len > 1:
             grouped_labels = [
-                np.asarray(labels[i * seq_len : (i + 1) * seq_len], dtype=np.float32).reshape(seq_len, -1)
+                np.asarray(labels[i * seq_len : (i + 1) * seq_len], dtype=np_dtype).reshape(seq_len, -1)
                 for i in range(n_sequences)
             ]
         elif len(labels) == n_sequences:
             grouped_labels = [
-                np.asarray(labels[i], dtype=np.float32) for i in range(n_sequences)
+                np.asarray(labels[i], dtype=np_dtype) for i in range(n_sequences)
             ]
         else:
             self.raise_error(

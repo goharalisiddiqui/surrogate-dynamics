@@ -2,9 +2,8 @@ from typing import Any, Dict, List, Tuple, Union
 
 import numpy as np
 import torch
-from torch.utils.data import Dataset
-
 from collective_encoder.datasets.base import BaseDataset
+from torch.utils.data import Dataset
 
 
 class TimeseriesDataset(Dataset, BaseDataset):
@@ -30,7 +29,7 @@ class TimeseriesDataset(Dataset, BaseDataset):
 
     _IDENTIFIER = "TIMESERIES"
     _REQUIRED_ARGS: List[str] = []
-    _OPTIONAL_ARGS: Dict[str, Any] = {}
+    _OPTIONAL_ARGS: Dict[str, Any] = BaseDataset._OPTIONAL_ARGS.copy()
 
     def __init__(
         self,
@@ -42,7 +41,7 @@ class TimeseriesDataset(Dataset, BaseDataset):
         Dataset.__init__(self)
         BaseDataset.__init__(self, args=args, **kwargs)
 
-        dtype = torch.get_default_dtype()
+        dtype = self.dtype
         arr = np.asarray(datapoints)
         if arr.ndim == 2:
             # Single feature without trailing feature dim: (n_datapoints, sequence_length) -> (n_datapoints, sequence_length, 1)
@@ -57,7 +56,7 @@ class TimeseriesDataset(Dataset, BaseDataset):
             torch.tensor(arr[i], dtype=dtype) for i in range(len(arr))
         ]
         self.labels: List[torch.Tensor] = [
-            torch.tensor(l, dtype=dtype).flatten() for l in labels
+            torch.tensor(lbl, dtype=dtype).flatten() for lbl in labels
         ]
 
     def __len__(self) -> int:
@@ -78,7 +77,7 @@ class TimeseriesDataset(Dataset, BaseDataset):
         """
         return (
             np.array([d.numpy() for d in self.data]),
-            np.array([l.numpy() for l in self.labels]),
+            np.array([lbl.numpy() for lbl in self.labels]),
         )
 
     def get_norm_data(self) -> np.ndarray:

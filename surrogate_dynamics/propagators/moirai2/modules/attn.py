@@ -25,7 +25,9 @@ from jaxtyping import Bool, Float, Int
 from torch import nn
 
 from surrogate_dynamics.propagators.moirai2.modules.attn_bias import AttentionBias
-from surrogate_dynamics.propagators.moirai2.modules.attn_projection import QueryKeyProjection
+from surrogate_dynamics.propagators.moirai2.modules.attn_projection import (
+    QueryKeyProjection,
+)
 
 # TODO: Support returning weights
 # TODO: Support caching (return past_key_value)
@@ -274,7 +276,7 @@ class GroupedQueryAttention(nn.Module):
             key,
             value,
             attn_mask=attn_mask,
-            dropout_p=self.attn_dropout_p,
+            dropout_p=self.attn_dropout_p if self.training else 0.0,
             scale=self.softmax_scale,
         )
         out = rearrange(out, "... group hpg q_len dim -> ... q_len (group hpg dim)")

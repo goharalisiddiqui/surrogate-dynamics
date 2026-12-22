@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import numpy as np
 import torch
 import torch.nn.functional as F
+from collective_encoder.common.registry import get_module  # noqa: F401
 from darts.models.forecasting.foundation_model import FoundationModel
 from darts.utils.data.torch_datasets.utils import (
     ModuleStage,
@@ -18,16 +19,11 @@ from gslibs.utils.common import get_init_args, get_required_init_args
 from torch import nn
 from tqdm import tqdm
 
-from collective_encoder import TENSOR_PRECISION
-from collective_encoder.common.registry import get_module
 from surrogate_dynamics.finetuning.lora import (
     DEFAULT_LORA_TARGET_MODULES,
     apply_lora_to_module,
 )
-from surrogate_dynamics.likelihoods.resolver import (
-    _find_likelihood_class,
-    likelihood_resolver,
-)
+from surrogate_dynamics.likelihoods.resolver import likelihood_resolver
 from surrogate_dynamics.propagators.base import AutoregressivePropagatorBase
 
 
@@ -66,32 +62,32 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
         - ``inference_settings`` (dict, optional): Settings for ``predict_step`` rollout.
         - ``prediction_type`` (str, default ``"autoregressive"``): Evaluation forecasting
           mode (``"autoregressive"`` or ``"teacher_forced"``).
+        - ``train_input_noise_std`` (float, default ``0.0``): Standard deviation of
+          zero-mean Gaussian noise added to ``past_target`` during training only
+          (leaving ``future_target`` clean) to reduce autoregressive exposure bias.
     **kwargs
         Additional runtime keyword arguments forwarded to :class:`CENetBase`.
     """
 
     _IDENTIFIER = "DARTS"
-    _IDENTFIER = "DARTS"
     _REQUIRED_ARGS = [
         "darts_model_name",
     ]
 
     _OPTIONAL_ARGS = AutoregressivePropagatorBase._OPTIONAL_ARGS.copy()
     _OPTIONAL_ARGS.update({
-        "darts_model_args": {},
+        "darts_model_args": None,
         "target_dim": None,
         "feat_dynamic_real_dim": 0,
         "past_feat_dynamic_real_dim": 0,
         "static_covariates_dim": 0,
         "long_sequence_length": None,
-        "loss_fn": nn.MSELoss(),
+        "loss_fn": None,
         "lora": False,
         "lora_args": None,
         "freeze_backbone": False,
+        "train_input_noise_std": 0.0,
     })
-
-    _AUTOREGRESSIVE_TYPES = ("autoregressive", "autoregressive_rollout", "rollout")
-    _TEACHER_FORCED_TYPES = ("teacher_forced", "teacher-forced", "teacher")
 
     @staticmethod
     def extract_args_from_datamodule(datamodule: Any, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -185,8 +181,9 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
         super().__init__(args, **kwargs)
 
         self._validate_prediction_type()
-        self._rollout_context: Optional[torch.Tensor] = None
-        self._in_validation: bool = False
+        self.darts_model_args = dict(self.darts_model_args or {})
+        if self.loss_fn is None:
+            self.loss_fn = nn.MSELoss()
 
         if self.inference_settings is None:
             self.inference_settings = {}
@@ -197,27 +194,7 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
         self.losses = {
             "loss_prop": self.loss_prop,
         }
-        self.metrics = {
-            "mae_prop": self.metric_mae_prop,
-        }
-        self.test_metrics = self.metrics.copy()
-
-    def _get_train_params(self) -> List[nn.Parameter]:
-        """
-        Collect trainable parameters (`requires_grad=True`) from the model and any
-        parameterized loss modules.
-
-        Returns
-        -------
-        list of torch.nn.Parameter
-            All trainable parameters to pass to the optimizer.
-        """
-        params_from_losses: List[nn.Parameter] = []
-        for loss in self.losses.values():
-            if hasattr(loss, "parameters"):
-                params_from_losses.extend(loss.parameters())
-        all_params = list(self.parameters()) + params_from_losses
-        return [p for p in all_params if p.requires_grad]
+        self._set_propagator_metrics({"mae_prop": self.metric_mae_prop})
 
     _LOADING_FROM_CHECKPOINT: bool = False
 
@@ -311,7 +288,7 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
                 target_modules=target_modules,
                 trainable_modules=trainable_modules,
             )
-            self.propagator.to(dtype=TENSOR_PRECISION)
+            self.propagator.to(dtype=torch.get_default_dtype())
             self.log_info(
                 f"Applied LoRA (r={r}, alpha={alpha}, dropout={dropout}) to "
                 f"{self.darts_model_name} ({type(self.propagator).__name__}): "
@@ -409,7 +386,7 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
             ``static_covariates``, and ``future_target``.
         """
         np_dtype = (
-            np.float64 if TENSOR_PRECISION == torch.float64 else np.float32
+            np.float64 if torch.get_default_dtype() == torch.float64 else np.float32
         )
         t_in = int(self.input_chunk_length)
         t_out = int(self.output_chunk_length)
@@ -508,45 +485,6 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
             return [float(q) for q in prop.quantile_levels], 0
 
         return None, 0
-
-    @staticmethod
-    def _is_quantile_likelihood_spec(
-        likelihood: Union[str, Dict[str, Any], Any],
-    ) -> bool:
-        """
-        Determine whether a likelihood specification resolves to
-        :class:`~darts.utils.likelihood_models.QuantileRegression`.
-
-        Parameters
-        ----------
-        likelihood : str, dict, or object
-            Likelihood identifier, specification dictionary, or instance.
-
-        Returns
-        -------
-        bool
-            ``True`` if ``likelihood`` is or resolves to a ``QuantileRegression`` subclass.
-        """
-        if likelihood is None:
-            return False
-        if isinstance(likelihood, QuantileRegression):
-            return True
-        name: Optional[str] = None
-        if isinstance(likelihood, str):
-            name = likelihood
-        elif isinstance(likelihood, dict):
-            name = (
-                likelihood.get("type")
-                or likelihood.get("name")
-                or likelihood.get("likelihood")
-            )
-        if not name:
-            return False
-        try:
-            cls = _find_likelihood_class(str(name))
-            return issubclass(cls, QuantileRegression)
-        except Exception:
-            return False
 
     @staticmethod
     def _match_quantile_indices(
@@ -727,7 +665,7 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
 
         self.forecast_model.train_sample = self._build_dummy_train_sample()
         self.propagator: nn.Module = self.forecast_model._init_model().to(
-            dtype=TENSOR_PRECISION
+            dtype=torch.get_default_dtype()
         )
         self._apply_lora_or_freeze()
 
@@ -766,7 +704,13 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
         int
             Target / latent dimension ``self.latent_dim``.
         """
-        return int(getattr(self, "latent_dim", None) or getattr(self, "target_dim", 1) or 1)
+        nested_dim = (getattr(self, "darts_model_args", None) or {}).get("target_dim")
+        return int(
+            getattr(self, "latent_dim", None)
+            or getattr(self, "target_dim", None)
+            or nested_dim
+            or 1
+        )
 
     def _normalize_tensor(self, x: torch.Tensor) -> torch.Tensor:
         """
@@ -865,36 +809,6 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
     # ------------------------------------------------------------------
     # Forward Pass & Forecasting Modes
     # ------------------------------------------------------------------
-
-    def _validate_prediction_type(self) -> None:
-        """
-        Validate that ``self.prediction_type`` is a supported forecasting mode.
-
-        Raises
-        ------
-        ValueError
-            If ``self.prediction_type`` is not a recognized autoregressive or
-            teacher-forced mode string.
-        """
-        pred_type = str(self.prediction_type).strip().lower()
-        valid = self._AUTOREGRESSIVE_TYPES + self._TEACHER_FORCED_TYPES
-        if pred_type not in valid:
-            self.raise_error(
-                f"Invalid prediction_type='{self.prediction_type}'. "
-                f"Expected one of {valid}."
-            )
-        self.prediction_type = pred_type
-
-    def _is_autoregressive(self) -> bool:
-        """
-        Return ``True`` if the model is configured for autoregressive rollout during evaluation.
-
-        Returns
-        -------
-        bool
-            ``True`` when ``self.prediction_type`` is in ``_AUTOREGRESSIVE_TYPES``.
-        """
-        return str(self.prediction_type).strip().lower() in self._AUTOREGRESSIVE_TYPES
 
     def get_long_seq_length(self) -> int:
         """
@@ -1083,6 +997,7 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
                 "past_cov": past_cov,
                 "hist_fut_cov": hist_fut_cov,
                 "fut_cov": fut_cov,
+                "feat_dyn": feat_dyn,
                 "static_cov": static_cov,
                 "full_seq": full_seq,
             }
@@ -1193,6 +1108,11 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
         past_target = parsed["past_target"]
         future_target = parsed["future_target"]
         full_seq = parsed["full_seq"]
+        train_noise_std = (
+            float(getattr(self, "train_input_noise_std", 0.0) or 0.0)
+            if self.training
+            else 0.0
+        )
 
         if (
             not self.training
@@ -1201,27 +1121,69 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
         ):
             prop_out = self._forward_autoregressive(parsed)
         elif full_seq.shape[1] > self.sequence_length:
-            # Multi-chunk teacher-forced stepping across a long sequence (as in PropagatorTFT)
+            # Multi-chunk teacher-forced stepping across a long sequence
             i = 0
             chunks: List[torch.Tensor] = []
+            past_cov = parsed["past_cov"]
+            feat_dyn = parsed.get("feat_dyn")
+            static_cov = parsed["static_cov"]
             while i + self.sequence_length <= full_seq.shape[1]:
                 chunk_in = full_seq[:, i : i + self.input_chunk_length, :]
+                if train_noise_std > 0.0:
+                    chunk_in = chunk_in + torch.randn_like(chunk_in) * train_noise_std
                 chunk_fut = full_seq[
                     :,
                     i + self.input_chunk_length : i + self.sequence_length,
                     :,
                 ]
+                chunk_past_cov = (
+                    past_cov[:, i : i + self.input_chunk_length, :]
+                    if (
+                        past_cov is not None
+                        and past_cov.shape[1] >= i + self.input_chunk_length
+                    )
+                    else None
+                )
+                chunk_hist_fut_cov = (
+                    feat_dyn[:, i : i + self.input_chunk_length, :]
+                    if (
+                        feat_dyn is not None
+                        and feat_dyn.shape[1] >= i + self.input_chunk_length
+                    )
+                    else None
+                )
+                chunk_fut_cov = (
+                    feat_dyn[
+                        :,
+                        i + self.input_chunk_length : i + self.sequence_length,
+                        :,
+                    ]
+                    if (
+                        feat_dyn is not None
+                        and feat_dyn.shape[1] >= i + self.sequence_length
+                    )
+                    else None
+                )
                 chunks.append(
                     self._call_propagator(
                         past_target=chunk_in,
+                        past_cov=chunk_past_cov,
+                        hist_fut_cov=chunk_hist_fut_cov,
+                        fut_cov=chunk_fut_cov,
+                        static_cov=static_cov,
                         future_target=chunk_fut,
                     )
                 )
                 i += self.output_chunk_length
             prop_out = torch.cat(chunks, dim=1)
         else:
+            model_past_target = (
+                past_target + torch.randn_like(past_target) * train_noise_std
+                if train_noise_std > 0.0
+                else past_target
+            )
             prop_out = self._call_propagator(
-                past_target=past_target,
+                past_target=model_past_target,
                 past_cov=parsed["past_cov"],
                 hist_fut_cov=parsed["hist_fut_cov"],
                 fut_cov=parsed["fut_cov"],
@@ -1245,39 +1207,6 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
     # ------------------------------------------------------------------
     # Losses & Metrics
     # ------------------------------------------------------------------
-
-    def _resolve_future_target(
-        self,
-        output: torch.Tensor,
-        labels: Optional[torch.Tensor],
-        meta: Dict[str, Any],
-    ) -> torch.Tensor:
-        """
-        Extract the ground-truth future target tensor matching ``output``'s device and dtype.
-
-        Parameters
-        ----------
-        output : torch.Tensor
-            Predicted tensor.
-        labels : torch.Tensor, optional
-            Fallback label tensor.
-        meta : dict
-            Forward metadata dictionary containing ``future_target``.
-
-        Returns
-        -------
-        torch.Tensor
-            Ground-truth future target tensor of shape ``(B, T_pred, D)``.
-        """
-        future_target = meta.get("future_target")
-        if future_target is not None:
-            return future_target.to(device=output.device, dtype=output.dtype)
-        if labels is not None and labels.numel() == output.numel():
-            return labels.to(device=output.device, dtype=output.dtype).view_as(output)
-        self.raise_error(
-            "DartsForecastingModel requires 'future_target' in the input batch or "
-            "matching target labels to compute loss and metrics."
-        )
 
     def loss_prop(
         self,
@@ -1376,143 +1305,8 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
     # Test Plotter Hooks
     # ------------------------------------------------------------------
 
-    def on_validation_epoch_start(self) -> None:
-        """
-        Mark validation stage active and reset autoregressive rollout context.
-        """
-        self._in_validation = True
-        self._rollout_context = None
-
-    def on_validation_epoch_end(self) -> None:
-        """
-        Mark validation stage complete and reset autoregressive rollout context.
-        """
-        self._in_validation = False
-        self._rollout_context = None
-
-    def _plot_test_start(self) -> None:
-        """
-        Initialize test plotters prior to evaluation and reset rollout state.
-
-        For any test plotter whose class lists ``"embedding_model"`` in
-        ``_REQUIRED_ARGS`` and does not have ``"embedding_model"`` specified in its
-        configuration dictionary, attempts to extract ``embedding_model`` from the
-        active datamodule's dataset before delegating to
-        :meth:`~collective_encoder.models.base.CEModelBase._plot_test_start`.
-        """
-        self._rollout_context = None
-        dm = self._resolve_datamodule()
-        if (
-            self._is_autoregressive()
-            and dm is not None
-            and not getattr(dm, "sequential", True)
-        ):
-            self.log_warn(
-                f"Autoregressive rollout (prediction_type='{self.prediction_type}') is "
-                "running on a DataModule with sequential=False: rollout predictions are "
-                "generated continuously from the first context window, so frame-wise "
-                "test_mae_prop is compared against non-sequential windows."
-            )
-        ds = (
-            dm.get_any_dataset()
-            if (dm is not None and hasattr(dm, "get_any_dataset"))
-            else None
-        )
-        dm_embedding_model = (
-            getattr(ds, "embedding_model", None) or getattr(ds, "embedding_layer", None)
-            if ds is not None
-            else None
-        )
-
-        updated_plotters = []
-        for name, args in self.test_plotters:
-            plotter_args = (args or {}).copy()
-            try:
-                plotter_cls = get_module("testplotters", name)
-                required_args = getattr(plotter_cls, "_REQUIRED_ARGS", [])
-                optional_args = getattr(plotter_cls, "_OPTIONAL_ARGS", {})
-                if (
-                    "embedding_model" in required_args
-                    and plotter_args.get("embedding_model") is None
-                    and dm_embedding_model is not None
-                ):
-                    plotter_args["embedding_model"] = dm_embedding_model
-                if (
-                    ("datamodule" in required_args or "datamodule" in optional_args)
-                    and plotter_args.get("datamodule") is None
-                    and dm is not None
-                ):
-                    plotter_args["datamodule"] = dm
-            except Exception:
-                pass
-            updated_plotters.append((name, plotter_args))
-
-        self.test_plotters = updated_plotters
-        super()._plot_test_start()
-
-    def _plot_test_batch(
-        self,
-        inp: Any,
-        latent: torch.Tensor,
-        output: torch.Tensor,
-        labels: Any,
-        meta: Dict[str, Any],
-        datamodule: Any = None,
-    ) -> None:
-        """
-        Format sequence predictions, latents, and future horizon labels into 2-D
-        frame-level tensors before forwarding to test plotters.
-
-        Parameters
-        ----------
-        inp : Any
-            Batch of input data.
-        latent : torch.Tensor
-            Context sequence tensor of shape ``(batch_size, input_chunk_length, latent_dim)``.
-        output : torch.Tensor
-            Prediction tensor of shape ``(batch_size, T_pred, latent_dim)``.
-        labels : torch.Tensor or dict
-            Per-sequence ground-truth labels.
-        meta : dict of str to Any
-            Batch metadata dictionary from :meth:`forward`.
-        datamodule : Any, optional
-            Explicit datamodule instance.
-        """
-        dm = self._resolve_datamodule(datamodule)
-        label_names = dm.get_label_names() if dm is not None else []
-        n_labels = len(label_names)
-        pred_steps = output.shape[1] if (isinstance(output, torch.Tensor) and output.ndim == 3) else self.output_chunk_length
-        seq_len = int(self.input_chunk_length + pred_steps)
-
-        if isinstance(labels, torch.Tensor) and n_labels > 0:
-            batch_size = labels.shape[0]
-            if (
-                labels.ndim == 3
-                and labels.shape[1] >= self.input_chunk_length + pred_steps
-            ):
-                future_labels = labels[
-                    :,
-                    self.input_chunk_length : self.input_chunk_length + pred_steps,
-                    :,
-                ]
-                labels = future_labels.reshape(-1, n_labels)
-            elif labels.ndim == 2 and labels.shape[1] == seq_len * n_labels:
-                labels_3d = labels.reshape(batch_size, seq_len, n_labels)
-                future_labels = labels_3d[
-                    :,
-                    self.input_chunk_length : self.input_chunk_length + pred_steps,
-                    :,
-                ]
-                labels = future_labels.reshape(-1, n_labels)
-            elif labels.ndim == 2 and labels.shape[1] == pred_steps * n_labels:
-                labels = labels.reshape(-1, n_labels)
-
-        if isinstance(output, torch.Tensor) and output.ndim == 3:
-            output = output.reshape(-1, output.shape[-1])
-        if isinstance(latent, torch.Tensor) and latent.ndim == 3:
-            latent = latent.reshape(-1, latent.shape[-1])
-
-        plot_meta = meta
+    def _prepare_plot_meta(self, meta: Dict[str, Any]) -> Dict[str, Any]:
+        """Denormalize ``future_target`` in metadata when ``self.normIn`` is active."""
         if (
             self.normIn
             and isinstance(meta, dict)
@@ -1522,15 +1316,8 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
             plot_meta["future_target"] = self._denormalize_tensor(
                 meta["future_target"]
             )
-
-        super()._plot_test_batch(inp, latent, output, labels, plot_meta, datamodule=dm)
-
-    def _plot_test_finish(self) -> None:
-        """
-        Finalize test plotters and reset autoregressive rollout state.
-        """
-        self._rollout_context = None
-        super()._plot_test_finish()
+            return plot_meta
+        return meta
 
     # ------------------------------------------------------------------
     # Standalone Prediction Rollout
@@ -1553,19 +1340,16 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
                 f"Unknown keys in inference settings: {unknown_keys}. "
                 f"Allowed keys are: {allowed_keys}"
             )
-        if (
-            "predict_steps" in kwargs
-            and kwargs["predict_steps"] < self.sequence_length
-        ):
+        if "predict_steps" in kwargs and int(kwargs["predict_steps"]) <= 0:
             self.raise_error(
-                f"predict_steps must not be less than sequence_length "
-                f"({self.sequence_length}). Got predict_steps={kwargs['predict_steps']}."
+                f"predict_steps must be a positive integer. "
+                f"Got predict_steps={kwargs['predict_steps']}."
             )
         if kwargs.get("noise_type") is not None and self.likelihood is None:
             self.raise_error(
                 "Cannot specify noise_type in inference_settings when no likelihood model is used."
             )
-        self.inference_settings.update(kwargs)
+        super().set_inference_settings(**kwargs)
 
     @torch.inference_mode()
     def predict_step(
@@ -1604,10 +1388,17 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
         parsed = self._parse_forward_inputs(data)
         predict_steps = int(self.inference_settings["predict_steps"])
         inp = parsed["past_target"][0:1, : self.input_chunk_length, :]
+        static_cov = (
+            parsed["static_cov"][0:1] if parsed["static_cov"] is not None else None
+        )
         latent_prediction = inp.squeeze(0)
 
-        n_propagations = (
-            (predict_steps - self.input_chunk_length) // self.output_chunk_length + 1
+        n_propagations = max(
+            0,
+            math.ceil(
+                max(0, predict_steps - self.input_chunk_length)
+                / self.output_chunk_length
+            ),
         )
         pbar = tqdm(
             total=predict_steps,
@@ -1616,7 +1407,10 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
             ncols=80,
         )
         for _ in range(n_propagations):
-            raw_step = self._call_propagator(past_target=inp)
+            raw_step = self._call_propagator(
+                past_target=inp,
+                static_cov=static_cov,
+            )
             step_pred = self.prop_sample(raw_step)
             inp = torch.cat([inp, step_pred], dim=1)[
                 :, -self.input_chunk_length :, :

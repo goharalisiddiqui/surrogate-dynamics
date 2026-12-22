@@ -7,7 +7,6 @@ save_checkpoint: False
 save_serial_model: False
 
 load_model: null
-load_datamodule: null
 
 model_type: null
 model_args: {}
@@ -16,6 +15,8 @@ network_args: {}
 
 predict_steps: 1000
 include_warmup: False
+nogpu: False
+precision: null
 
 likelihood: null
 likelihood_args: null

@@ -7,9 +7,8 @@ and registers both custom ``surrogate_dynamics`` likelihoods and standard Darts
 likelihoods.
 """
 
-from darts.utils.likelihood_models.torch import TorchLikelihood
-
 from collective_encoder.common.registry import define_kind, lazy_exports, register
+from darts.utils.likelihood_models.torch import TorchLikelihood
 
 define_kind("likelihoods", TorchLikelihood)
 

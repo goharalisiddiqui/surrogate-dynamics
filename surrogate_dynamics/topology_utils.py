@@ -208,12 +208,12 @@ def deduplicate_symmetric_columns(
     if not valid_cols:
         return arr_2d[:, :0], [], []
 
-    has_tuples = atom_tuples is not None and len(atom_tuples) >= len(valid_cols)
+    has_tuples = atom_tuples is not None and len(atom_tuples) > max(valid_cols)
 
     # Step 2: Deduplicate bidirectional pairs
     kept: List[int] = []
     if deduplicate:
-        if has_tuples:
+        if has_tuples and atom_tuples is not None:
             seen_canon = set()
             for c in valid_cols:
                 canon = _canonical_atom_tuple(atom_tuples[c])
@@ -235,7 +235,7 @@ def deduplicate_symmetric_columns(
 
     labels: List[str] = []
     for elem_i, orig_c in enumerate(kept):
-        if has_tuples and orig_c < len(atom_tuples):
+        if has_tuples and atom_tuples is not None and orig_c < len(atom_tuples):
             atom_str = format_atom_tuple(atom_tuples[orig_c], atomic_numbers)
             labels.append(f"{coord_prefix} {elem_i} ({atom_str})")
         else:

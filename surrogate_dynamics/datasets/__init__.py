@@ -1,5 +1,5 @@
-import collective_encoder
-from collective_encoder.common.registry import register, lazy_exports
+import collective_encoder  # noqa: F401
+from collective_encoder.common.registry import lazy_exports, register
 
 _BUILTINS = {
     "TIMESERIES": ("surrogate_dynamics.datasets.timeseries", "TimeseriesDataset"),

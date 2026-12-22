@@ -1,6 +1,5 @@
 import math
 from contextlib import contextmanager
-from copy import deepcopy
 from typing import Any, Dict, Generator, List, Optional, Tuple, Union
 
 import numpy
@@ -9,11 +8,11 @@ import torch
 from einops import rearrange, reduce, repeat
 from jaxtyping import Bool, Float, Int
 
-from collective_encoder.common.registry import get_module
-from collective_encoder.models.neural_nets.base import CENetBase
 from surrogate_dynamics.finetuning import apply_lora_to_module
 from surrogate_dynamics.propagators.base import AutoregressivePropagatorBase
-from surrogate_dynamics.propagators.moirai2.modules.imputation import CausalMeanImputation
+from surrogate_dynamics.propagators.moirai2.modules.imputation import (
+    CausalMeanImputation,
+)
 from surrogate_dynamics.propagators.moirai2.modules.moirai2 import Moirai2Module
 
 
@@ -27,7 +26,6 @@ class Moirai2(AutoregressivePropagatorBase):
     """
 
     _IDENTIFIER = "MOIRAI2"
-    _IDENTFIER = "MOIRAI2"
     _REQUIRED_ARGS = [
         "prediction_length",
         "target_dim",
@@ -54,9 +52,6 @@ class Moirai2(AutoregressivePropagatorBase):
         "freeze_backbone": False,
     })
 
-    _AUTOREGRESSIVE_TYPES = ("autoregressive", "autoregressive_rollout", "rollout")
-    _TEACHER_FORCED_TYPES = ("teacher_forced", "teacher-forced", "teacher")
-
     @staticmethod
     def extract_args_from_datamodule(datamodule, args: dict) -> dict:
         """
@@ -80,9 +75,15 @@ class Moirai2(AutoregressivePropagatorBase):
             else None
         )
         if any_ds is not None:
-            if getattr(any_ds, "context_length", None) is not None:
+            if (
+                out_args.get("context_length") is None
+                and getattr(any_ds, "context_length", None) is not None
+            ):
                 out_args["context_length"] = int(any_ds.context_length)
-            if getattr(any_ds, "prediction_length", None) is not None:
+            if (
+                out_args.get("prediction_length") is None
+                and getattr(any_ds, "prediction_length", None) is not None
+            ):
                 out_args["prediction_length"] = int(any_ds.prediction_length)
 
         if any_ds is not None and hasattr(any_ds, "get_feature_dims"):
@@ -138,17 +139,17 @@ class Moirai2(AutoregressivePropagatorBase):
 
         if self.likelihood is not None:
             l_args = dict(self.likelihood_args or {})
-            if "quantiles" not in l_args:
+            if (
+                self._is_quantile_likelihood_spec(self.likelihood)
+                and "quantiles" not in l_args
+            ):
                 l_args.setdefault("quantiles", list(self.propagator.quantile_levels))
             self.set_likelihood(self.likelihood, l_args)
 
         self.losses = {
             "loss_prop": self.loss_prop,
         }
-        self.metrics = {
-            "mae_prop": self.metric_mae_prop,
-        }
-        self.test_metrics = self.metrics.copy()
+        self._set_propagator_metrics({"mae_prop": self.metric_mae_prop})
 
     _LOADING_FROM_CHECKPOINT: bool = False
 
@@ -213,41 +214,13 @@ class Moirai2(AutoregressivePropagatorBase):
                 "prediction_type='teacher_forced' when fine-tuning."
             )
 
-    def _get_train_params(self) -> List[torch.nn.Parameter]:
-        """
-        Return all trainable parameters (``requires_grad=True``) from the model and
-        its loss modules.
-
-        Returns
-        -------
-        list of torch.nn.Parameter
-            Parameters to pass to the optimizer.
-
-        Raises
-        ------
-        ValueError
-            If no parameters have ``requires_grad=True``.
-        """
-        params_from_losses = []
-        for loss in self.losses.values():
-            if hasattr(loss, "parameters"):
-                params_from_losses.extend(loss.parameters())
-        all_params = list(self.parameters()) + params_from_losses
-        trainable_params = [p for p in all_params if p.requires_grad]
-        if len(trainable_params) == 0:
-            self.raise_error(
-                "Moirai2 has no trainable parameters (all parameters have "
-                "requires_grad=False)."
-            )
-        return trainable_params
-
     def _apply_lora_or_freeze(self) -> None:
         """
-        Apply LoRA adapters to ``self.propagator`` when ``self.lora`` is ``True``,
-        or freeze the transformer encoder backbone when ``self.freeze_backbone`` is
-        ``True``.
+        Apply LoRA adapters to ``self.propagator`` when ``self.lora`` or
+        ``self.lora_args`` is set, or freeze the transformer encoder backbone
+        when ``self.freeze_backbone`` is ``True``.
         """
-        if self.lora:
+        if bool(self.lora) or bool(self.lora_args):
             lora_cfg = dict(self.lora_args or {})
             summary = apply_lora_to_module(
                 self.propagator,
@@ -705,7 +678,7 @@ class Moirai2(AutoregressivePropagatorBase):
                         reduce(
                             (
                                 self._patched_seq_pad(
-                                    patch_size, past_is_pad, -1, left=True
+                                    patch_size, past_is_pad, -1, left=True, value=1
                                 )
                                 == 0
                             ).int(),
@@ -805,7 +778,7 @@ class Moirai2(AutoregressivePropagatorBase):
                     reduce(
                         (
                             self._patched_seq_pad(
-                                patch_size, past_is_pad, -1, left=True
+                                patch_size, past_is_pad, -1, left=True, value=1
                             )
                             == 0
                         ).int(),
@@ -1094,15 +1067,21 @@ class Moirai2(AutoregressivePropagatorBase):
                     num_quantiles=self.propagator.num_quantiles,
                     patch_size=self.propagator.patch_size,
                 )
+                q_orig_dtype = quantile_prediction_next_step.dtype
+                q_input = (
+                    quantile_prediction_next_step.float()
+                    if q_orig_dtype in (torch.bfloat16, torch.float16)
+                    else quantile_prediction_next_step
+                )
                 quantile_prediction_next_step = torch.quantile(
-                    quantile_prediction_next_step,
+                    q_input,
                     torch.tensor(
                         self.propagator.quantile_levels,
                         device=device,
-                        dtype=quantile_prediction_next_step.dtype,
+                        dtype=q_input.dtype,
                     ),
                     dim=-2,
-                )
+                ).to(dtype=q_orig_dtype)
                 quantile_prediction = quantile_prediction.clone()
                 quantile_prediction[..., adjusted_assign_index, :, :] = rearrange(
                     quantile_prediction_next_step,
@@ -1243,36 +1222,6 @@ class Moirai2(AutoregressivePropagatorBase):
             "Expected a dict of tensors from DartsTimeseriesDataset or a torch.Tensor."
         )
 
-    def _validate_prediction_type(self) -> None:
-        """
-        Validate that ``self.prediction_type`` is a supported forecasting mode.
-
-        Raises
-        ------
-        ValueError
-            If ``self.prediction_type`` is not one of the supported autoregressive
-            or teacher-forced identifiers.
-        """
-        pred_type = str(self.prediction_type).strip().lower()
-        valid = self._AUTOREGRESSIVE_TYPES + self._TEACHER_FORCED_TYPES
-        if pred_type not in valid:
-            self.raise_error(
-                f"Invalid prediction_type='{self.prediction_type}'. "
-                f"Expected one of {valid}."
-            )
-        self.prediction_type = pred_type
-
-    def _is_autoregressive(self) -> bool:
-        """
-        Return ``True`` if the model is configured for autoregressive rollout.
-
-        Returns
-        -------
-        bool
-            ``True`` when ``self.prediction_type`` is in ``_AUTOREGRESSIVE_TYPES``.
-        """
-        return str(self.prediction_type).strip().lower() in self._AUTOREGRESSIVE_TYPES
-
     def get_context_length(self) -> int:
         """Return the required past context length."""
         return int(self.context_length)
@@ -1322,17 +1271,24 @@ class Moirai2(AutoregressivePropagatorBase):
         likelihood: Union[str, Dict[str, Any], Any],
         likelihood_args: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """Override or set likelihood, defaulting quantiles to model quantile levels."""
+        """Override or set likelihood, defaulting quantiles for quantile likelihoods."""
         l_args = dict(likelihood_args or {})
-        if hasattr(self, "propagator") and getattr(self.propagator, "quantile_levels", None) is not None:
-            if "quantiles" not in l_args:
-                l_args.setdefault("quantiles", list(self.propagator.quantile_levels))
+        if (
+            self._is_quantile_likelihood_spec(likelihood)
+            and hasattr(self, "propagator")
+            and getattr(self.propagator, "quantile_levels", None) is not None
+            and "quantiles" not in l_args
+        ):
+            l_args.setdefault("quantiles", list(self.propagator.quantile_levels))
         super().set_likelihood(likelihood, l_args)
 
     def _forward_autoregressive(
         self,
         parsed: Dict[str, Optional[torch.Tensor]],
-    ) -> Float[torch.Tensor, "batch num_quantiles future_time tgt"]:
+    ) -> Tuple[
+        Float[torch.Tensor, "batch future_time tgt"],
+        Float[torch.Tensor, "batch num_quantiles future_time tgt"],
+    ]:
         """
         Execute an autoregressive rollout across the batch of sequence windows.
 
@@ -1348,9 +1304,11 @@ class Moirai2(AutoregressivePropagatorBase):
 
         Returns
         -------
-        torch.Tensor
-            Stacked quantile predictions of shape
-            ``(batch_size, num_quantiles, prediction_length, target_dim)``.
+        tuple of (torch.Tensor, torch.Tensor)
+            - ``point_preds``: Stacked sampled/median point predictions of shape
+              ``(batch_size, prediction_length, target_dim)``.
+            - ``quantile_preds``: Stacked quantile predictions of shape
+              ``(batch_size, num_quantiles, prediction_length, target_dim)``.
         """
         past_target = parsed["past_target"]
         batch_size = past_target.shape[0]
@@ -1367,6 +1325,7 @@ class Moirai2(AutoregressivePropagatorBase):
         past_feat_dyn = parsed["past_feat_dynamic_real"]
         past_obs_feat_dyn = parsed["past_observed_feat_dynamic_real"]
 
+        step_point_preds: List[torch.Tensor] = []
         step_quantile_preds: List[torch.Tensor] = []
         for b in range(batch_size):
             step_raw = self._rollout_step(
@@ -1392,12 +1351,15 @@ class Moirai2(AutoregressivePropagatorBase):
             step_point_pred = self._sample_next(step_raw).to(
                 device=cur_context.device, dtype=cur_context.dtype
             )
+            step_point_preds.append(step_point_pred)
             cur_context = torch.cat([cur_context, step_point_pred], dim=1)[
                 :, -self.context_length :, :
             ]
 
         self._rollout_context = cur_context.detach()
-        return torch.cat(step_quantile_preds, dim=0)
+        return torch.cat(step_point_preds, dim=0), torch.cat(
+            step_quantile_preds, dim=0
+        )
 
     def forward(
         self,
@@ -1428,7 +1390,7 @@ class Moirai2(AutoregressivePropagatorBase):
             and not getattr(self, "_in_validation", False)
             and self._is_autoregressive()
         ):
-            quantile_preds = self._forward_autoregressive(parsed)
+            point_pred, quantile_preds = self._forward_autoregressive(parsed)
         else:
             quantile_preds = self._forward_quantiles(
                 past_target=parsed["past_target"],
@@ -1442,8 +1404,7 @@ class Moirai2(AutoregressivePropagatorBase):
                 past_feat_dynamic_real=parsed["past_feat_dynamic_real"],
                 past_observed_feat_dynamic_real=parsed["past_observed_feat_dynamic_real"],
             )
-
-        point_pred = self._extract_point_prediction(quantile_preds)
+            point_pred = self._extract_point_prediction(quantile_preds)
         meta: Dict[str, Any] = {
             "quantile_preds": quantile_preds,
             "quantile_preds_btcq": rearrange(quantile_preds, "b q t c -> b t c q"),
@@ -1456,22 +1417,6 @@ class Moirai2(AutoregressivePropagatorBase):
     # ------------------------------------------------------------------
     # Losses & Metrics
     # ------------------------------------------------------------------
-
-    def _resolve_future_target(
-        self,
-        output: torch.Tensor,
-        labels: Optional[torch.Tensor],
-        meta: Dict[str, Any],
-    ) -> torch.Tensor:
-        future_target = meta.get("future_target")
-        if future_target is not None:
-            return future_target.to(device=output.device, dtype=output.dtype)
-        if labels is not None and labels.numel() == output.numel():
-            return labels.to(device=output.device, dtype=output.dtype).view_as(output)
-        self.raise_error(
-            "Moirai2 requires 'future_target' in the input batch (via DartsTimeseriesDataset "
-            "with prediction_length > 0) or matching target labels to compute loss/metrics."
-        )
 
     def loss_prop(
         self,
@@ -1541,157 +1486,6 @@ class Moirai2(AutoregressivePropagatorBase):
             mae = abs_err.mean()
 
         return mae, {}
-
-    # ------------------------------------------------------------------
-    # Test Plotter Hooks
-    # ------------------------------------------------------------------
-
-    def on_validation_epoch_start(self) -> None:
-        """
-        Mark validation stage active and reset autoregressive rollout context.
-        """
-        self._in_validation = True
-        self._rollout_context = None
-
-    def on_validation_epoch_end(self) -> None:
-        """
-        Mark validation stage complete and reset autoregressive rollout context.
-        """
-        self._in_validation = False
-        self._rollout_context = None
-
-    def _plot_test_start(self) -> None:
-        """
-        Initialize test plotters prior to evaluation.
-
-        For any test plotter whose class lists ``"embedding_model"`` in
-        ``_REQUIRED_ARGS`` and does not have ``"embedding_model"`` specified in its
-        configuration dictionary, attempts to extract ``embedding_model`` from the
-        active datamodule's dataset before delegating to
-        :meth:`~collective_encoder.models.base.CEModelBase._plot_test_start`.
-        """
-        self._rollout_context = None
-        dm = self._resolve_datamodule()
-        if (
-            self._is_autoregressive()
-            and dm is not None
-            and getattr(dm, "sequential", True) is False
-        ):
-            self.log_warn(
-                "Autoregressive rollout (prediction_type='autoregressive') is running "
-                "on a DataModule with sequential=False: rollout predictions are "
-                "generated continuously from the first context window, so frame-wise "
-                "test_mae_prop is compared against non-sequential windows."
-            )
-        ds = (
-            dm.get_any_dataset()
-            if (dm is not None and hasattr(dm, "get_any_dataset"))
-            else None
-        )
-        dm_embedding_model = (
-            getattr(ds, "embedding_model", None) or getattr(ds, "embedding_layer", None)
-            if ds is not None
-            else None
-        )
-
-        updated_plotters = []
-        for name, args in self.test_plotters:
-            plotter_args = (args or {}).copy()
-            try:
-                plotter_cls = get_module("testplotters", name)
-                required_args = getattr(plotter_cls, "_REQUIRED_ARGS", [])
-                optional_args = getattr(plotter_cls, "_OPTIONAL_ARGS", {})
-                if (
-                    "embedding_model" in required_args
-                    and plotter_args.get("embedding_model") is None
-                    and dm_embedding_model is not None
-                ):
-                    plotter_args["embedding_model"] = dm_embedding_model
-                if (
-                    ("datamodule" in required_args or "datamodule" in optional_args)
-                    and plotter_args.get("datamodule") is None
-                    and dm is not None
-                ):
-                    plotter_args["datamodule"] = dm
-            except Exception:
-                pass
-            updated_plotters.append((name, plotter_args))
-
-        self.test_plotters = updated_plotters
-        super()._plot_test_start()
-
-    def _plot_test_batch(
-        self,
-        inp: Any,
-        latent: torch.Tensor,
-        output: torch.Tensor,
-        labels: Any,
-        meta: Dict[str, Any],
-        datamodule: Any = None,
-    ) -> None:
-        """
-        Format sequence predictions, latents, and future horizon labels into 2-D
-        frame-level tensors before forwarding to test plotters.
-
-        Parameters
-        ----------
-        inp : Any
-            Batch of input data.
-        latent : torch.Tensor
-            Context sequence tensor of shape ``(batch_size, context_length, target_dim)``.
-        output : torch.Tensor
-            Point prediction tensor of shape ``(batch_size, prediction_length, target_dim)``.
-        labels : torch.Tensor or dict
-            Per-sequence ground-truth labels.
-        meta : dict of str to Any
-            Batch metadata dictionary from :meth:`forward`.
-        datamodule : Any, optional
-            Explicit datamodule instance.
-        """
-        dm = self._resolve_datamodule(datamodule)
-        label_names = dm.get_label_names() if dm is not None else []
-        n_labels = len(label_names)
-        seq_len = int(self.context_length + self.prediction_length)
-
-        if isinstance(labels, torch.Tensor) and n_labels > 0:
-            batch_size = labels.shape[0]
-            if (
-                labels.ndim == 3
-                and labels.shape[1] >= self.context_length + self.prediction_length
-            ):
-                future_labels = labels[
-                    :,
-                    self.context_length : self.context_length + self.prediction_length,
-                    :,
-                ]
-                labels = future_labels.reshape(-1, n_labels)
-            elif labels.ndim == 2 and labels.shape[1] == seq_len * n_labels:
-                labels_3d = labels.reshape(batch_size, seq_len, n_labels)
-                future_labels = labels_3d[
-                    :,
-                    self.context_length : self.context_length + self.prediction_length,
-                    :,
-                ]
-                labels = future_labels.reshape(-1, n_labels)
-            elif (
-                labels.ndim == 2
-                and labels.shape[1] == self.prediction_length * n_labels
-            ):
-                labels = labels.reshape(-1, n_labels)
-
-        if isinstance(output, torch.Tensor) and output.ndim == 3:
-            output = output.reshape(-1, output.shape[-1])
-        if isinstance(latent, torch.Tensor) and latent.ndim == 3:
-            latent = latent.reshape(-1, latent.shape[-1])
-
-        super()._plot_test_batch(inp, latent, output, labels, meta, datamodule=dm)
-
-    def _plot_test_finish(self) -> None:
-        """
-        Finalize test plotters and reset autoregressive rollout state.
-        """
-        self._rollout_context = None
-        super()._plot_test_finish()
 
     # ------------------------------------------------------------------
     # Prediction

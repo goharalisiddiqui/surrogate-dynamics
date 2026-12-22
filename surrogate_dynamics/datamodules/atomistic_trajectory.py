@@ -1,11 +1,8 @@
-import warnings
 from typing import Any, Dict, List, Optional
 
-import torch
 from collective_encoder.datamodules.coordinates import CoordinatesDataModule
-from surrogate_dynamics.datamodules.timeseries.base import BaseTimeseriesDataModule
 
-warnings.filterwarnings("ignore")
+from surrogate_dynamics.datamodules.timeseries.base import BaseTimeseriesDataModule
 
 
 class AtomisticTrajectoryDataModule(CoordinatesDataModule, BaseTimeseriesDataModule):
@@ -86,14 +83,14 @@ class AtomisticTrajectoryDataModule(CoordinatesDataModule, BaseTimeseriesDataMod
 
         injected = False
         for proc in processors:
-            if proc["type"] in ("CHUNK", "COARSE_GRAIN"):
-                existing_len = proc["args"].get("sequence_length")
-                if existing_len is not None and existing_len != self.sequence_length:
+            if str(proc.get("type", "")).upper() == "CHUNK":
+                existing_len = proc["args"].get("chunk_length")
+                if existing_len is not None and int(existing_len) != int(self.sequence_length):
                     self.raise_error(
-                        f"Processor '{proc['type']}' has sequence_length={existing_len}, "
+                        f"Processor 'CHUNK' has chunk_length={existing_len}, "
                         f"which conflicts with DataModule sequence_length={self.sequence_length}."
                     )
-                proc["args"]["sequence_length"] = self.sequence_length
+                proc["args"]["chunk_length"] = self.sequence_length
                 injected = True
                 break
 
@@ -117,19 +114,8 @@ class AtomisticTrajectoryDataModule(CoordinatesDataModule, BaseTimeseriesDataMod
         self._inject_chunk_processor()
         super()._initialize_datareader()
 
-    def _validate_traj_length(
-        self,
-        traj: List[Any],
-        expected_length: int,
-        failed_indices: List[int] = None,
-        split_name: str = "",
-    ) -> None:
-        """
-        Validate that the read trajectory split contains ``expected_length * sequence_length`` frames.
-        """
-        super()._validate_traj_length(
-            traj=traj,
-            expected_length=expected_length * self.sequence_length,
-            failed_indices=failed_indices,
-            split_name=split_name,
-        )
+    def _create_datasets(self) -> None:
+        """Create split datasets and deduplicate shared embedding models."""
+        super()._create_datasets()
+        if hasattr(self, "_deduplicate_embedding_models"):
+            self._deduplicate_embedding_models()

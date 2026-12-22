@@ -213,10 +213,24 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
         else:
             candidates = (split_req,)
 
-        for split_name in candidates:
-            ds = getattr(dm, f"{split_name}_data", None)
-            if ds is not None and len(ds) > 0:
-                return ds, split_name
+        def _find_split() -> Tuple[Optional[Any], str]:
+            for split_name in candidates:
+                ds = getattr(dm, f"{split_name}_data", None)
+                if ds is not None and len(ds) > 0:
+                    return ds, split_name
+            return None, ""
+
+        ds_found, split_found = _find_split()
+        if ds_found is not None:
+            return ds_found, split_found
+
+        if hasattr(dm, "setup"):
+            for stage in ("predict", "test", "fit"):
+                try:
+                    dm.setup(stage=stage)
+                except Exception:
+                    continue
+            return _find_split()
         return None, ""
 
     @staticmethod
@@ -485,6 +499,20 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
         if not usable_keys or n_auto is None or n_auto <= 1:
             return pred_geom, 0
 
+        topo_indices = resolve_species_topology_indices(self.embedding_model, species_id)
+        dedup = bool(self.deduplicate_pairs)
+        unique_cols_by_coord: Dict[str, List[int]] = {}
+        for coord_key, _ in usable_keys:
+            width = perms[coord_key].shape[1]
+            r_sub = np.asarray(ref_geom[coord_key], dtype=np.float64)[:, :width]
+            _, kept_cols, _ = deduplicate_symmetric_columns(
+                r_sub,
+                atom_tuples=topo_indices.get(coord_key),
+                coord_prefix=self._COORD_PREFIX.get(coord_key, coord_key),
+                deduplicate=dedup,
+            )
+            unique_cols_by_coord[coord_key] = kept_cols or list(range(width))
+
         best_k = 0
         best_cost = float("inf")
         for k in range(n_auto):
@@ -494,10 +522,8 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
                 width = len(perm_idx)
                 p_sub = np.asarray(pred_geom[coord_key], dtype=np.float64)[:, :width][:, perm_idx]
                 r_sub = np.asarray(ref_geom[coord_key], dtype=np.float64)[:, :width]
-                # Score using unique even columns for speed when angles/dihedrals are paired
-                step = 2 if (coord_key in ("angles", "dihedrals") and width % 2 == 0) else 1
                 col_w1s: List[float] = []
-                for c in range(0, width, step):
+                for c in unique_cols_by_coord[coord_key]:
                     rv = r_sub[:, c]
                     pv = p_sub[:, c]
                     rv = rv[np.isfinite(rv)]
@@ -1223,7 +1249,14 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
             name_map = self._resolve_species_name_map(uniq)
             species_label = ", ".join(name_map[int(s)] for s in uniq)
 
-        decoded_pred = self._decode_predictions(pred, species_ids=raw_sids)
+        cached_decoded = getattr(self, "_last_decoded_pred", None)
+        if (
+            cached_decoded is not None
+            and getattr(self, "_last_decoded_pred_id", None) == id(pred)
+        ):
+            decoded_pred = cached_decoded
+        else:
+            decoded_pred = self._decode_predictions(pred, species_ids=raw_sids)
         pred_geom = self._extract_geometry_from_decoded(decoded_pred)
         if not pred_geom:
             self.log_warn(
@@ -1306,7 +1339,19 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
             )
 
         if self.save_metrics_json:
-            summary = {
+            def _sanitize_json(obj: Any) -> Any:
+                if isinstance(obj, dict):
+                    return {str(k): _sanitize_json(v) for k, v in obj.items()}
+                if isinstance(obj, (list, tuple)):
+                    return [_sanitize_json(v) for v in obj]
+                if isinstance(obj, (float, np.floating)):
+                    val = float(obj)
+                    return val if math.isfinite(val) else None
+                if isinstance(obj, np.integer):
+                    return int(obj)
+                return obj
+
+            summary = _sanitize_json({
                 "species": species_label,
                 "primary_reference": primary_ref_key,
                 "selected_automorphism_index": selected_auto_idx,
@@ -1316,8 +1361,8 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
                 "pooled_metrics": metrics_by_ref,
                 "metrics": metrics_by_ref,
                 "drift_w1": drift_w1,
-            }
+            })
             out_json = os.path.join(self.outpath, "geometry_distribution_metrics.json")
             with open(out_json, "w") as f:
-                json.dump(summary, f, indent=2)
+                json.dump(summary, f, indent=2, allow_nan=False)
             self.log_info(f"Saved geometry distribution metrics to {out_json}")

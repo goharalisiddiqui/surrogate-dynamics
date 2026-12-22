@@ -6,7 +6,7 @@ registers time-series decoding test plotters with the shared ``collective_encode
 registry.
 """
 
-import collective_encoder
+import collective_encoder  # noqa: F401
 from collective_encoder.common.registry import lazy_exports, register
 
 _BUILTINS = {

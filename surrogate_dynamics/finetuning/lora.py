@@ -45,6 +45,8 @@ class LoRALinear(nn.Module):
         Dropout probability applied to the input of the LoRA branch.
     """
 
+    _merged: torch.Tensor
+
     def __init__(
         self,
         base_layer: nn.Linear,
@@ -89,7 +91,7 @@ class LoRALinear(nn.Module):
         self.r = int(r)
         self.alpha = float(alpha)
         self.scaling = self.alpha / float(self.r)
-        self.merged = False
+        self.register_buffer("_merged", torch.tensor(False, dtype=torch.bool))
 
         # Freeze pretrained base parameters
         for param in self.base_layer.parameters():
@@ -108,6 +110,20 @@ class LoRALinear(nn.Module):
             torch.zeros((self.out_features, self.r), device=device, dtype=dtype)
         )
         self.reset_lora_parameters()
+
+    @property
+    def merged(self) -> bool:
+        """
+        Whether the LoRA update is currently folded into ``base_layer.weight``.
+
+        Stored in a registered buffer (``_merged``) so checkpoint save/load
+        preserves merge state and prevents double-applying adapters.
+        """
+        return bool(self._merged.item())
+
+    @merged.setter
+    def merged(self, value: bool) -> None:
+        self._merged.fill_(bool(value))
 
     def reset_lora_parameters(self) -> None:
         """
@@ -166,16 +182,23 @@ class LoRALinear(nn.Module):
             Output tensor of shape ``(..., out_features)``.
         """
         target_dtype = self.base_layer.weight.dtype
-        if x.is_floating_point() and x.dtype != target_dtype:
+        try:
+            autocast_active = torch.is_autocast_enabled(x.device.type)
+        except TypeError:
+            autocast_active = (
+                (x.device.type == "cuda" and torch.is_autocast_enabled())
+                or (x.device.type == "cpu" and torch.is_autocast_cpu_enabled())
+            )
+        if not autocast_active and x.is_floating_point() and x.dtype != target_dtype:
             x = x.to(dtype=target_dtype)
 
-        base_out = self.base_layer(x)
+        base_out: torch.Tensor = self.base_layer(x)
         if self.merged:
             return base_out
 
         lora_x = self.lora_dropout(x)
         lora_hidden = F.linear(lora_x, self.lora_A)
-        lora_out = F.linear(lora_hidden, self.lora_B) * self.scaling
+        lora_out: torch.Tensor = F.linear(lora_hidden, self.lora_B) * self.scaling
         return base_out + lora_out
 
     def extra_repr(self) -> str:
@@ -291,9 +314,19 @@ def apply_lora_to_module(
         param.requires_grad = False
 
     # Step 2: Locate matching nn.Linear submodules and replace them with LoRALinear
+    existing_lora_prefixes = {
+        name
+        for name, submodule in module.named_modules()
+        if name and isinstance(submodule, LoRALinear)
+    }
     linear_targets: List[str] = []
     for name, submodule in list(module.named_modules()):
         if not name or isinstance(submodule, LoRALinear):
+            continue
+        if any(
+            name == prefix or name.startswith(f"{prefix}.")
+            for prefix in existing_lora_prefixes
+        ):
             continue
         if isinstance(submodule, nn.Linear) and _matches_target(
             name, target_modules

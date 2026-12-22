@@ -3,40 +3,13 @@ import inspect
 import pkgutil
 from typing import Any, Dict, Optional, Union
 
+from collective_encoder.common.registry import available, get_module
 from darts.utils.likelihood_models.torch import TorchLikelihood
 
-import surrogate_dynamics.likelihoods  # Ensure "likelihoods" plugin kind is registered
-from collective_encoder.common.registry import available, get_module
-
-_REGISTRY = {
-    "Gaussian": (
-        "surrogate_dynamics.likelihoods.modified_gaussian",
-        "ModifiedGaussianLikelihood",
-    ),
-    "ModifiedGaussian": (
-        "surrogate_dynamics.likelihoods.modified_gaussian",
-        "ModifiedGaussianLikelihood",
-    ),
-    "Laplace": ("darts.utils.likelihood_models", "LaplaceLikelihood"),
-    "LogNormal": ("darts.utils.likelihood_models", "LogNormalLikelihood"),
-    "Quantile": (
-        "surrogate_dynamics.likelihoods.modified_quantile",
-        "ModifiedQuantileRegression",
-    ),
-    "ModifiedQuantile": (
-        "surrogate_dynamics.likelihoods.modified_quantile",
-        "ModifiedQuantileRegression",
-    ),
-}
+import surrogate_dynamics.likelihoods  # noqa: F401 - ensure "likelihoods" plugin kind is registered
 
 _DEFAULT_ARGS: Dict[str, Dict[str, Any]] = {
     "Gaussian": {
-        "prior_mu": 0.0,
-        "prior_sigma": 1.0,
-        "prior_strength": 0.5,
-        "beta_nll": 0.0,
-    },
-    "GAUSSIAN": {
         "prior_mu": 0.0,
         "prior_sigma": 1.0,
         "prior_strength": 0.5,
@@ -61,14 +34,15 @@ _DEFAULT_ARGS: Dict[str, Dict[str, Any]] = {
         "beta_nll": 0.0,
     },
     "Laplace": {"prior_mu": 0.0, "prior_b": 1.0, "prior_strength": 0.5},
-    "LAPLACE": {"prior_mu": 0.0, "prior_b": 1.0, "prior_strength": 0.5},
     "LogNormal": {"prior_mu": 0.0, "prior_sigma": 1.0, "prior_strength": 0.5},
-    "LOGNORMAL": {"prior_mu": 0.0, "prior_sigma": 1.0, "prior_strength": 0.5},
     "Quantile": {"quantiles": [0.1, 0.5, 0.9]},
-    "QUANTILE": {"quantiles": [0.1, 0.5, 0.9]},
     "ModifiedQuantile": {"quantiles": [0.1, 0.5, 0.9]},
     "MODIFIED_QUANTILE": {"quantiles": [0.1, 0.5, 0.9]},
     "ModifiedQuantileRegression": {"quantiles": [0.1, 0.5, 0.9]},
+}
+
+_DEFAULT_ARGS_CASEFOLD: Dict[str, Dict[str, Any]] = {
+    k.upper(): v for k, v in _DEFAULT_ARGS.items()
 }
 
 
@@ -99,11 +73,6 @@ def _find_likelihood_class(likelihood_name: str) -> type:
     upper_map = {k.upper(): k for k in reg_names}
     if likelihood_name.upper() in upper_map:
         return get_module("likelihoods", upper_map[likelihood_name.upper()])
-
-    if likelihood_name in _REGISTRY:
-        module_name, class_name = _REGISTRY[likelihood_name]
-        module = importlib.import_module(module_name)
-        return getattr(module, class_name)
 
     # Dynamic search across surrogate_dynamics.likelihoods submodules
     sd_pkg = importlib.import_module("surrogate_dynamics.likelihoods")
@@ -171,13 +140,17 @@ def likelihood_resolver(
     merged_args: Dict[str, Any] = dict(likelihood_args or {})
     if isinstance(likelihood_name, dict):
         spec = dict(likelihood_name)
-        name = spec.pop("type", None) or spec.pop("name", None) or spec.pop("likelihood", None)
+        name = (
+            spec.pop("type", None)
+            or spec.pop("name", None)
+            or spec.pop("likelihood", None)
+        )
         if not name:
             raise ValueError(
                 f"Dictionary likelihood specification must contain 'type' or 'name', got: {likelihood_name}"
             )
-        nested_args = spec.pop("args", None) or spec.pop("likelihood_args", None) or spec
-        merged_args = {**dict(nested_args), **merged_args}
+        nested_args = spec.pop("args", None) or spec.pop("likelihood_args", None) or {}
+        merged_args = {**spec, **dict(nested_args), **merged_args}
         likelihood_name = str(name)
 
     likelihood_class = _find_likelihood_class(str(likelihood_name))
@@ -188,7 +161,7 @@ def likelihood_resolver(
         p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
     )
 
-    init_kwargs = _DEFAULT_ARGS.get(str(likelihood_name), {}).copy()
+    init_kwargs = _DEFAULT_ARGS_CASEFOLD.get(str(likelihood_name).upper(), {}).copy()
     for k, v in merged_args.items():
         if v is not None or k not in init_kwargs:
             init_kwargs[k] = v

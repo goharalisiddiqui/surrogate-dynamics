@@ -5,12 +5,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-
-import surrogate_dynamics
 from collective_encoder.common.registry import get_module
-from surrogate_dynamics.datamodules.timeseries import TimeseriesDataModule
+
+import surrogate_dynamics  # noqa: F401
 from surrogate_dynamics.finetuning.lora import LoRALinear
-from surrogate_dynamics.predictor import main as predictor_main
 from surrogate_dynamics.propagators.ttm import (
     TinyTimeMixer,
     TinyTimeMixerConfig,
@@ -209,6 +207,12 @@ def test_ttm_predictor_integration(tmp_path):
         def __init__(self, ctx_len: int, pred_len: int):
             self._ctx = ctx_len
             self._pred = pred_len
+
+        def _calculate_indices(self):
+            pass
+
+        def _create_datasets(self):
+            pass
 
         def get_context_length(self) -> int:
             return self._ctx

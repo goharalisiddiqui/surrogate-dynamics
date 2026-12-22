@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 import torch
+
 from surrogate_dynamics.predictor import validate_plotters_for_prediction
 from surrogate_dynamics.propagators.base import AutoregressivePropagatorBase
 
@@ -147,6 +148,8 @@ class DummyTimeseriesDataModule:
 @pytest.mark.unit
 def test_base_timeseries_datamodule_hierarchy():
     """Verify TimeseriesDataModule and AtomisticTrajectoryDataModule inherit from BaseTimeseriesDataModule."""
+    from collective_encoder.datamodules.coordinates import CoordinatesDataModule
+
     from surrogate_dynamics.datamodules import (
         AtomisticTrajectoryDataModule,
         BaseTimeseriesDataModule,
@@ -154,8 +157,6 @@ def test_base_timeseries_datamodule_hierarchy():
         TimeseriesDataModule,
         UnivariateTimeseriesDataModule,
     )
-
-    from collective_encoder.datamodules.coordinates import CoordinatesDataModule
 
     assert issubclass(TimeseriesDataModule, BaseTimeseriesDataModule)
     assert issubclass(UnivariateTimeseriesDataModule, BaseTimeseriesDataModule)
@@ -432,6 +433,62 @@ def test_compute_per_dimension_variance_and_predictor_auto_resolve(tmp_path):
     qr = ModifiedQuantileRegression(quantiles=[0.1, 0.5, 0.9], args=resolved_args)
     out = qr.sample(torch.zeros(1, 8, 4, 3))
     assert out.shape == (1, 8, 4)
+
+
+@pytest.mark.unit
+def test_darts_train_input_noise_only_during_training():
+    """Verify train_input_noise_std perturbs past_target during training only and keeps future_target clean."""
+    from types import SimpleNamespace
+
+    from surrogate_dynamics.propagators.darts import DartsForecastingModel
+
+    captured = []
+
+    class CapturePropagator(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.dummy = torch.nn.Parameter(torch.zeros(1))
+
+        def forward(self, x_in):
+            captured.append(
+                (x_in.past_target.detach().clone(), x_in.future_target)
+            )
+            b, _, d = x_in.past_target.shape
+            return SimpleNamespace(prediction=torch.zeros(b, 4, d, 1))
+
+    model = DartsForecastingModel.__new__(DartsForecastingModel)
+    torch.nn.Module.__init__(model)
+    model.propagator = CapturePropagator()
+    model.input_chunk_length = 8
+    model.output_chunk_length = 4
+    model.sequence_length = 12
+    model.long_sequence_length = 12
+    model.latent_dim = 3
+    model.normIn = False
+    model.likelihood = None
+    model.prediction_type = "teacher_forced"
+    model._in_validation = False
+    model.train_input_noise_std = 0.05
+
+    past = torch.zeros(2, 8, 3)
+    fut = torch.ones(2, 4, 3)
+    batch = {"past_target": past, "future_target": fut}
+
+    # Training mode: past_target is perturbed, future_target remains clean
+    torch.manual_seed(0)
+    model.train()
+    _, _, meta_train = model.forward(batch)
+    seen_past_train, seen_fut_train = captured[-1]
+    assert not torch.allclose(seen_past_train, past)
+    assert torch.allclose(seen_fut_train, fut)
+    assert torch.allclose(meta_train["future_target"], fut)
+
+    # Eval mode: past_target is untouched
+    model.eval()
+    model.forward(batch)
+    seen_past_eval, _ = captured[-1]
+    assert torch.allclose(seen_past_eval, past)
+
 
 
 
