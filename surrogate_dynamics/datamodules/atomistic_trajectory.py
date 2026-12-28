@@ -1,5 +1,8 @@
+import math
+import random
 from typing import Any, Dict, List, Optional
 
+import numpy as np
 from collective_encoder.datamodules.coordinates import CoordinatesDataModule
 
 from surrogate_dynamics.datamodules.timeseries.base import BaseTimeseriesDataModule
@@ -15,10 +18,15 @@ class AtomisticTrajectoryDataModule(CoordinatesDataModule, BaseTimeseriesDataMod
     :class:`~surrogate_dynamics.datamodules.timeseries.base.BaseTimeseriesDataModule`.
 
     Loads sequences as chunks of consecutive frames from a molecular trajectory
-    by injecting a ``Chunk`` processor into the underlying trajectory datareader
-    (e.g., ``COMPRESSED_TRAJECTORY``), and scales dataloader batch sizes by
-    ``sequence_length`` so each batch contains ``batch_size`` complete sequences
-    of consecutive frames.
+    by injecting a ``CHUNK`` processor into the underlying trajectory datareader
+    (e.g., ``COMPRESSED_TRAJECTORY``). Each dataset item in ``ATOMISTIC_DARTS``
+    represents one complete sequence of ``sequence_length`` consecutive frames,
+    so each DataLoader batch contains ``batch_size`` sequences.
+
+    To guarantee zero frame leakage across train, validation, test, and predict
+    splits when overlapping windows are used (``stride < sequence_length``), a
+    purge gap of at least ``sequence_length - 1`` raw frames is enforced between
+    consecutive disjoint splits.
 
     Parameters
     ----------
@@ -65,6 +73,127 @@ class AtomisticTrajectoryDataModule(CoordinatesDataModule, BaseTimeseriesDataMod
             Prediction horizon length, or ``None`` if not configured.
         """
         return self._resolve_prediction_length()
+
+    def _get_chunk_frame_span(self) -> int:
+        """
+        Return the number of raw trajectory frames spanned by each chunk start index.
+
+        Returns
+        -------
+        int
+            Chunk span in raw frames (at least ``1``).
+        """
+        dr = getattr(self, "datareader", None)
+        if dr is not None and hasattr(dr, "get_processors"):
+            for proc in dr.get_processors():
+                if getattr(proc, "_IDENTIFIER", "").upper() == "CHUNK":
+                    clen = getattr(proc, "chunk_length", None)
+                    if clen is not None:
+                        return max(1, int(clen))
+        return max(1, int(getattr(self, "sequence_length", 1) or 1))
+
+    def _calculate_non_leaking_split_indices(
+        self, shuffle_within_split: bool
+    ) -> None:
+        """
+        Partition ``self._index_pool`` into disjoint train/val/test/predict
+        start-index splits with a purge gap of at least ``chunk_span - 1`` raw
+        frames between consecutive active splits to prevent frame leakage.
+
+        Parameters
+        ----------
+        shuffle_within_split : bool
+            If ``True``, shuffle the start indices within each disjoint split
+            after partitioning.
+        """
+        chunk_span = self._get_chunk_frame_span()
+        stride = int(getattr(self, "stride", 1) or 1)
+        purge_steps = max(0, math.ceil(chunk_span / stride) - 1)
+
+        disjoint_splits = [
+            ("train", int(self.train_size)),
+            ("val", int(self.validation_size)),
+        ]
+        if not self.test_full_dataset:
+            disjoint_splits.append(("test", int(self.test_size)))
+        disjoint_splits.append(("predict", int(self.predict_size)))
+
+        active_splits = [name for name, sz in disjoint_splits if sz > 0]
+        n_gaps = max(0, len(active_splits) - 1)
+
+        if shuffle_within_split and (purge_steps == 0 or n_gaps == 0):
+            super()._calculate_random_indices()
+            return
+
+        if shuffle_within_split and purge_steps > 0 and n_gaps > 0:
+            self.log_warn(
+                f"sequential=False with stride={stride} < sequence_length={chunk_span} "
+                f"would leak overlapping frames across splits; partitioning into disjoint "
+                f"chronological split blocks separated by a purge gap of {purge_steps} "
+                f"start indices (>= {chunk_span - 1} raw frames) and shuffling within each split."
+            )
+
+        pool = self._index_pool
+        total_requested = sum(sz for _, sz in disjoint_splits)
+        total_required = total_requested + n_gaps * purge_steps
+        if len(pool) < total_required:
+            self.raise_error(
+                f"Not enough available chunk start indices ({len(pool)}) for leakage-free "
+                f"splitting with sequence_length={chunk_span}, stride={stride} "
+                f"(requires {total_requested} split chunks + {n_gaps} purge gap(s) of "
+                f"{purge_steps} start indices = {total_required} total; "
+                f"train={self.train_size}, val={self.validation_size}, "
+                f"test={0 if self.test_full_dataset else self.test_size}, "
+                f"predict={self.predict_size}).",
+                ValueError,
+            )
+
+        start = random.randint(0, len(pool) - total_required)
+        cursor = start
+        placed_any = False
+        assigned: Dict[str, np.ndarray] = {}
+
+        for name, sz in disjoint_splits:
+            if sz <= 0:
+                assigned[name] = np.array([], dtype=int)
+                continue
+            if placed_any:
+                cursor += purge_steps
+            split_arr = pool[cursor : cursor + sz].copy()
+            if shuffle_within_split:
+                split_list = split_arr.tolist()
+                random.shuffle(split_list)
+                split_arr = np.array(split_list, dtype=int)
+            assigned[name] = split_arr
+            cursor += sz
+            placed_any = True
+
+        self.train_indices = assigned["train"]
+        self.val_indices = assigned["val"]
+        self.test_indices = (
+            pool.copy() if self.test_full_dataset else assigned["test"]
+        )
+        self.predict_indices = assigned["predict"]
+
+        for label_name, arr in (
+            ("Train", self.train_indices),
+            ("Validation", self.val_indices),
+            ("Test", self.test_indices),
+            ("Predict", self.predict_indices),
+        ):
+            if len(arr) > 0:
+                self.log_info(
+                    f"{label_name} indices ({len(arr)}): "
+                    f"min={int(np.min(arr))} - max={int(np.max(arr))}"
+                )
+
+    def _calculate_sequential_indices(self) -> None:
+        """Calculate chronological split indices with frame-leakage purge gaps."""
+        self._calculate_non_leaking_split_indices(shuffle_within_split=False)
+
+    def _calculate_random_indices(self) -> None:
+        """Calculate leakage-free shuffled split indices."""
+        self._calculate_non_leaking_split_indices(shuffle_within_split=True)
 
     def _inject_chunk_processor(self) -> None:
         """
@@ -117,5 +246,4 @@ class AtomisticTrajectoryDataModule(CoordinatesDataModule, BaseTimeseriesDataMod
     def _create_datasets(self) -> None:
         """Create split datasets and deduplicate shared embedding models."""
         super()._create_datasets()
-        if hasattr(self, "_deduplicate_embedding_models"):
-            self._deduplicate_embedding_models()
+        self._deduplicate_embedding_models()

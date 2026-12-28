@@ -23,6 +23,7 @@ from surrogate_dynamics.finetuning.lora import (
     DEFAULT_LORA_TARGET_MODULES,
     apply_lora_to_module,
 )
+from surrogate_dynamics.likelihoods.modified_quantile import _sample_quantiles
 from surrogate_dynamics.likelihoods.resolver import likelihood_resolver
 from surrogate_dynamics.propagators.base import AutoregressivePropagatorBase
 
@@ -188,7 +189,18 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
         if self.inference_settings is None:
             self.inference_settings = {}
 
-        self.likelihood = self._resolve_likelihood()
+        self._raw_likelihood_spec = (
+            self.likelihood
+            if self.likelihood is not None
+            else self.darts_model_args.get("likelihood")
+        )
+        merged_l_args: Dict[str, Any] = {}
+        if isinstance(self.darts_model_args.get("likelihood_args"), dict):
+            merged_l_args.update(self.darts_model_args["likelihood_args"])
+        if isinstance(self.likelihood_args, dict):
+            merged_l_args.update(self.likelihood_args)
+        self._raw_likelihood_args = merged_l_args or None
+
         self._init_model()
 
         self.losses = {
@@ -605,14 +617,71 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
                 except AttributeError:
                     pass
 
+    @staticmethod
+    def _sync_likelihood_tensor(likelihood: Any, model_output: torch.Tensor) -> None:
+        """
+        Ensure any cached ``quantiles_tensor`` on a Darts ``QuantileRegression``
+        likelihood matches ``model_output.device`` and ``model_output.dtype``.
+
+        Parameters
+        ----------
+        likelihood : object
+            Active likelihood or ``_finetuning_likelihood`` instance.
+        model_output : torch.Tensor
+            Raw model output tensor passed to ``compute_loss``.
+        """
+        if not isinstance(likelihood, QuantileRegression):
+            return
+        quantiles = getattr(likelihood, "quantiles", None)
+        if quantiles is None:
+            return
+        q_tensor = getattr(likelihood, "quantiles_tensor", None)
+        if getattr(likelihood, "first", False):
+            if (
+                model_output.ndim == 4
+                and model_output.shape[3] == len(quantiles)
+            ):
+                likelihood.quantiles_tensor = torch.tensor(
+                    quantiles,
+                    device=model_output.device,
+                    dtype=model_output.dtype,
+                )
+                likelihood.first = False
+        elif (
+            q_tensor is None
+            or q_tensor.device != model_output.device
+            or q_tensor.dtype != model_output.dtype
+        ):
+            likelihood.quantiles_tensor = torch.tensor(
+                quantiles,
+                device=model_output.device,
+                dtype=model_output.dtype,
+            )
+
     def _init_model(self) -> None:
         """
         Instantiate the Darts forecasting wrapper and initialize its underlying
         PyTorch ``PLForecastingModule`` as ``self.propagator``.
+
+        For Darts :class:`FoundationModel` subclasses, resolves and aligns any
+        configured quantile likelihood **after** ``_init_model()`` so the
+        likelihood adopts the pretrained foundation model's native quantile grid
+        and updates ``user_quantile_indices`` cleanly.
         """
         model_cls = self._find_darts_model()
         self._validate_lora_config(model_cls)
         self._check_model_args(model_cls)
+
+        is_foundation = issubclass(model_cls, FoundationModel)
+        raw_likelihood = getattr(self, "_raw_likelihood_spec", self.likelihood)
+        raw_likelihood_args = getattr(
+            self, "_raw_likelihood_args", self.likelihood_args
+        )
+
+        if not is_foundation:
+            self.likelihood = self._resolve_likelihood()
+        else:
+            self.likelihood = None
 
         model_args = get_init_args(model_cls)
         accepts_var_kw = any(
@@ -623,16 +692,20 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
             model_kwargs = dict(self.darts_model_args or {})
             model_kwargs.pop("likelihood_args", None)
             model_kwargs.pop("target_dim", None)
+            if is_foundation:
+                model_kwargs.pop("likelihood", None)
         else:
             model_kwargs = {
                 arg: self.darts_model_args.get(arg)
                 for arg in model_args
                 if arg in self.darts_model_args
             }
+            if is_foundation:
+                model_kwargs.pop("likelihood", None)
 
         if (
             bool(self.lora) or bool(self.lora_args) or bool(self.freeze_backbone)
-        ) and issubclass(model_cls, FoundationModel):
+        ) and is_foundation:
             model_kwargs.setdefault("enable_finetuning", True)
 
         if self.likelihood is not None:
@@ -648,7 +721,8 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
 
         self.forecast_model = model_cls(**model_kwargs)
         if (
-            self.likelihood is None
+            not is_foundation
+            and self.likelihood is None
             and getattr(self.forecast_model, "likelihood", None) is not None
         ):
             self.likelihood = self.forecast_model.likelihood
@@ -667,6 +741,11 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
         self.propagator: nn.Module = self.forecast_model._init_model().to(
             dtype=torch.get_default_dtype()
         )
+        if is_foundation:
+            if raw_likelihood is not None:
+                self.set_likelihood(raw_likelihood, raw_likelihood_args)
+            elif getattr(self.forecast_model, "likelihood", None) is not None:
+                self.likelihood = self.forecast_model.likelihood
         self._apply_lora_or_freeze()
 
     # ------------------------------------------------------------------
@@ -852,6 +931,11 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
         Convert raw propagator output ``prop_out`` of shape ``(B, T_out, D, n_params)``
         into point/sampled predictions of shape ``(B, T_out, D)``.
 
+        During foundation-model fine-tuning (when ``_finetuning_likelihood`` is
+        present and ``prop_out`` contains the full pretrained quantile grid),
+        samples cleanly against ``_finetuning_likelihood`` while preserving
+        ``prop_out.dtype``.
+
         Parameters
         ----------
         prop_out : torch.Tensor
@@ -862,6 +946,30 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
         torch.Tensor
             Sampled or point prediction tensor of shape ``(B, T_out, D)``.
         """
+        ft_likelihood = getattr(
+            getattr(self, "propagator", None), "_finetuning_likelihood", None
+        )
+        in_ft_stage = self.training or getattr(self, "_in_validation", False)
+        if (
+            in_ft_stage
+            and ft_likelihood is not None
+            and prop_out.ndim == 4
+            and (
+                self.likelihood is None
+                or (
+                    isinstance(self.likelihood, QuantileRegression)
+                    and len(self.likelihood.quantiles) != prop_out.shape[-1]
+                )
+            )
+        ):
+            if (
+                isinstance(ft_likelihood, QuantileRegression)
+                and len(ft_likelihood.quantiles) == prop_out.shape[-1]
+            ):
+                return _sample_quantiles(ft_likelihood.quantiles, prop_out)
+            return ft_likelihood.sample(prop_out).to(
+                device=prop_out.device, dtype=prop_out.dtype
+            )
         return self._sample_next(prop_out)
 
     def _call_propagator(
@@ -1026,6 +1134,46 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
             f"Unsupported input type for DartsForecastingModel.forward: {type(data)}."
         )
 
+    @staticmethod
+    def _slice_or_pad_cov(
+        cov: Optional[torch.Tensor],
+        start: int,
+        length: int,
+    ) -> Optional[torch.Tensor]:
+        """
+        Slice ``cov[:, start : start + length, :]``, gracefully clamping/padding
+        with the last available frame if ``cov`` is shorter than ``start + length``.
+
+        Parameters
+        ----------
+        cov : torch.Tensor or None
+            Covariate tensor of shape ``(B, T, C)``.
+        start : int
+            Start timestep index.
+        length : int
+            Required window length.
+
+        Returns
+        -------
+        torch.Tensor or None
+            Covariate slice of shape ``(B, length, C)``, or ``None`` if ``cov`` is ``None``.
+        """
+        if cov is None:
+            return None
+        total = cov.shape[1]
+        if total == 0:
+            return None
+        if start + length <= total:
+            return cov[:, start : start + length, :]
+        if start < total:
+            avail = cov[:, start:total, :]
+            pad_n = length - avail.shape[1]
+            return torch.cat([avail, cov[:, -1:, :].expand(-1, pad_n, -1)], dim=1)
+        if total >= length:
+            return cov[:, -length:, :]
+        pad_n = length - total
+        return torch.cat([cov, cov[:, -1:, :].expand(-1, pad_n, -1)], dim=1)
+
     def _forward_autoregressive(
         self, parsed: Dict[str, Optional[torch.Tensor]]
     ) -> torch.Tensor:
@@ -1047,6 +1195,7 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
             Stacked raw propagator outputs of shape
             ``(batch_size, output_chunk_length, latent_dim, n_params)``.
         """
+        self._check_autoregressive_alignment()
         past_target = parsed["past_target"]
         batch_size = past_target.shape[0]
         cur_context = (
@@ -1136,33 +1285,14 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
                     i + self.input_chunk_length : i + self.sequence_length,
                     :,
                 ]
-                chunk_past_cov = (
-                    past_cov[:, i : i + self.input_chunk_length, :]
-                    if (
-                        past_cov is not None
-                        and past_cov.shape[1] >= i + self.input_chunk_length
-                    )
-                    else None
+                chunk_past_cov = self._slice_or_pad_cov(
+                    past_cov, i, self.input_chunk_length
                 )
-                chunk_hist_fut_cov = (
-                    feat_dyn[:, i : i + self.input_chunk_length, :]
-                    if (
-                        feat_dyn is not None
-                        and feat_dyn.shape[1] >= i + self.input_chunk_length
-                    )
-                    else None
+                chunk_hist_fut_cov = self._slice_or_pad_cov(
+                    feat_dyn, i, self.input_chunk_length
                 )
-                chunk_fut_cov = (
-                    feat_dyn[
-                        :,
-                        i + self.input_chunk_length : i + self.sequence_length,
-                        :,
-                    ]
-                    if (
-                        feat_dyn is not None
-                        and feat_dyn.shape[1] >= i + self.sequence_length
-                    )
-                    else None
+                chunk_fut_cov = self._slice_or_pad_cov(
+                    feat_dyn, i + self.input_chunk_length, self.output_chunk_length
                 )
                 chunks.append(
                     self._call_propagator(
@@ -1175,6 +1305,37 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
                     )
                 )
                 i += self.output_chunk_length
+
+            total_future = full_seq.shape[1] - self.input_chunk_length
+            covered = len(chunks) * self.output_chunk_length
+            if covered < total_future:
+                rem = total_future - covered
+                tail_start = full_seq.shape[1] - self.sequence_length
+                tail_in = full_seq[:, tail_start : tail_start + self.input_chunk_length, :]
+                if train_noise_std > 0.0:
+                    tail_in = tail_in + torch.randn_like(tail_in) * train_noise_std
+                tail_fut = full_seq[
+                    :,
+                    tail_start + self.input_chunk_length : full_seq.shape[1],
+                    :,
+                ]
+                tail_out = self._call_propagator(
+                    past_target=tail_in,
+                    past_cov=self._slice_or_pad_cov(
+                        past_cov, tail_start, self.input_chunk_length
+                    ),
+                    hist_fut_cov=self._slice_or_pad_cov(
+                        feat_dyn, tail_start, self.input_chunk_length
+                    ),
+                    fut_cov=self._slice_or_pad_cov(
+                        feat_dyn,
+                        tail_start + self.input_chunk_length,
+                        self.output_chunk_length,
+                    ),
+                    static_cov=static_cov,
+                    future_target=tail_fut,
+                )
+                chunks.append(tail_out[:, -rem:])
             prop_out = torch.cat(chunks, dim=1)
         else:
             model_past_target = (
@@ -1239,8 +1400,30 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
         """
         prop_out = meta["prop_out"]
         future_target = self._resolve_future_target(output, labels, meta)
+        ft_likelihood = getattr(
+            getattr(self, "propagator", None), "_finetuning_likelihood", None
+        )
 
-        if self.likelihood is not None:
+        if (
+            ft_likelihood is not None
+            and prop_out.ndim == 4
+            and prop_out.shape[-1] > 1
+            and (
+                not isinstance(ft_likelihood, QuantileRegression)
+                or len(ft_likelihood.quantiles) == prop_out.shape[-1]
+            )
+        ):
+            self._sync_likelihood_tensor(ft_likelihood, prop_out)
+            try:
+                loss_res = ft_likelihood.compute_loss(prop_out, future_target, None)
+            except TypeError:
+                loss_res = ft_likelihood.compute_loss(prop_out, future_target)
+            if isinstance(loss_res, tuple):
+                loss, loss_meta = loss_res
+                return loss, loss_meta
+            return loss_res, {}
+        elif self.likelihood is not None:
+            self._sync_likelihood_tensor(self.likelihood, prop_out)
             try:
                 loss_res = self.likelihood.compute_loss(prop_out, future_target, None)
             except TypeError:
@@ -1249,14 +1432,6 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
                 loss, loss_meta = loss_res
                 return loss, loss_meta
             return loss_res, {}
-        elif (
-            getattr(self.propagator, "_finetuning_likelihood", None) is not None
-            and prop_out.ndim == 4
-            and prop_out.shape[-1] > 1
-        ):
-            ft_likelihood = self.propagator._finetuning_likelihood
-            loss = ft_likelihood.compute_loss(prop_out, future_target, None)
-            return loss, {}
         else:
             pred = (
                 prop_out.squeeze(-1)
@@ -1377,20 +1552,42 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
         data, _ = self._batch_split(batch)
         if "predict_steps" not in self.inference_settings:
             point_pred, past_target, meta = self(data)
+            if self.normIn:
+                past_target = self._denormalize_tensor(past_target)
             result = {
                 "point_prediction": point_pred,
                 "past_target": past_target,
             }
             if meta.get("future_target") is not None:
-                result["future_target"] = meta["future_target"]
+                fut = meta["future_target"]
+                if self.normIn:
+                    fut = self._denormalize_tensor(fut)
+                result["future_target"] = fut
             return result
 
         parsed = self._parse_forward_inputs(data)
         predict_steps = int(self.inference_settings["predict_steps"])
-        inp = parsed["past_target"][0:1, : self.input_chunk_length, :]
-        static_cov = (
-            parsed["static_cov"][0:1] if parsed["static_cov"] is not None else None
+        param = next(self.propagator.parameters(), None)
+        target_device = (
+            param.device if param is not None else parsed["past_target"].device
         )
+        target_dtype = (
+            param.dtype
+            if (param is not None and param.is_floating_point())
+            else parsed["past_target"].dtype
+        )
+
+        def _align_first(t: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+            if t is None:
+                return None
+            return t[0:1].to(device=target_device, dtype=target_dtype)
+
+        inp = parsed["past_target"][0:1, : self.input_chunk_length, :].to(
+            device=target_device, dtype=target_dtype
+        )
+        static_cov = _align_first(parsed["static_cov"])
+        past_cov = _align_first(parsed["past_cov"])
+        feat_dyn = _align_first(parsed.get("feat_dyn"))
         latent_prediction = inp.squeeze(0)
 
         n_propagations = max(
@@ -1406,12 +1603,26 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
             desc="Autoregressive Propagation",
             ncols=80,
         )
-        for _ in range(n_propagations):
+        for step_idx in range(n_propagations):
+            t_offset = step_idx * self.output_chunk_length
             raw_step = self._call_propagator(
                 past_target=inp,
+                past_cov=self._slice_or_pad_cov(
+                    past_cov, t_offset, self.input_chunk_length
+                ),
+                hist_fut_cov=self._slice_or_pad_cov(
+                    feat_dyn, t_offset, self.input_chunk_length
+                ),
+                fut_cov=self._slice_or_pad_cov(
+                    feat_dyn,
+                    t_offset + self.input_chunk_length,
+                    self.output_chunk_length,
+                ),
                 static_cov=static_cov,
             )
-            step_pred = self.prop_sample(raw_step)
+            step_pred = self.prop_sample(raw_step).to(
+                device=inp.device, dtype=inp.dtype
+            )
             inp = torch.cat([inp, step_pred], dim=1)[
                 :, -self.input_chunk_length :, :
             ]

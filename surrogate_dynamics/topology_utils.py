@@ -294,16 +294,29 @@ def get_species_coord_permutations(
         return None
 
     aligner = getattr(embedding_model, "automorphism_aligner", None)
-    if aligner is not None and species_id is not None:
-        sid = int(species_id)
-        if hasattr(aligner, "_get_species_perms"):
-            perms = aligner._get_species_perms(sid)
+    if aligner is not None:
+        if species_id is not None and hasattr(aligner, "_get_species_perms"):
+            perms = aligner._get_species_perms(int(species_id))
             if perms is not None and perms["bond_perm"].shape[0] > 1:
                 return {
                     "bonds": perms["bond_perm"].detach().cpu().numpy(),
                     "angles": perms["angle_perm"].detach().cpu().numpy(),
                     "dihedrals": perms["torsion_perm"].detach().cpu().numpy(),
                 }
+        def_bond = getattr(aligner, "_default_bond_perm", None)
+        def_angle = getattr(aligner, "_default_angle_perm", None)
+        def_torsion = getattr(aligner, "_default_torsion_perm", None)
+        if (
+            def_bond is not None
+            and def_angle is not None
+            and def_torsion is not None
+            and def_bond.shape[0] > 1
+        ):
+            return {
+                "bonds": def_bond.detach().cpu().numpy(),
+                "angles": def_angle.detach().cpu().numpy(),
+                "dihedrals": def_torsion.detach().cpu().numpy(),
+            }
 
     topo = resolve_species_topology_indices(embedding_model, species_id)
     z_list = resolve_species_atomic_numbers(embedding_model, species_id)

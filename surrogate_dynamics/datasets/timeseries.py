@@ -55,9 +55,69 @@ class TimeseriesDataset(Dataset, BaseDataset):
         self.data: List[torch.Tensor] = [
             torch.tensor(arr[i], dtype=dtype) for i in range(len(arr))
         ]
-        self.labels: List[torch.Tensor] = [
-            torch.tensor(lbl, dtype=dtype).flatten() for lbl in labels
-        ]
+        self.labels: List[torch.Tensor] = self._normalize_labels(
+            labels, len(self.data), dtype
+        )
+
+    def _normalize_labels(
+        self,
+        labels: Any,
+        n_samples: int,
+        dtype: torch.dtype,
+    ) -> List[torch.Tensor]:
+        """
+        Validate and convert ``labels`` into a list of ``n_samples`` 1-D tensors.
+
+        Supports ``None``, dictionary-valued labels (mapping keys to arrays/tensors
+        with leading dimension ``n_samples``), and array/sequence labels.
+
+        Parameters
+        ----------
+        labels : Any
+            Input labels corresponding to the dataset samples.
+        n_samples : int
+            Expected number of samples (``len(self.data)``).
+        dtype : torch.dtype
+            Target floating-point tensor dtype.
+
+        Returns
+        -------
+        list of torch.Tensor
+            List of length ``n_samples`` containing 1-D label tensors.
+        """
+        if labels is None:
+            return [torch.empty((0,), dtype=dtype) for _ in range(n_samples)]
+
+        if isinstance(labels, dict):
+            if len(labels) == 0:
+                return [torch.empty((0,), dtype=dtype) for _ in range(n_samples)]
+            cols = []
+            for k, v in labels.items():
+                v_arr = (
+                    v.detach().cpu().numpy()
+                    if isinstance(v, torch.Tensor)
+                    else np.asarray(v)
+                )
+                if len(v_arr) != n_samples:
+                    self.raise_error(
+                        f"Label dictionary key '{k}' has length {len(v_arr)}, "
+                        f"expected {n_samples} to match datapoints.",
+                        ValueError,
+                    )
+                if v_arr.ndim == 1:
+                    v_arr = v_arr.reshape(n_samples, 1)
+                elif v_arr.ndim > 2:
+                    v_arr = v_arr.reshape(n_samples, -1)
+                cols.append(v_arr)
+            combined = np.concatenate(cols, axis=1) if len(cols) > 1 else cols[0]
+            return [torch.tensor(combined[i], dtype=dtype).flatten() for i in range(n_samples)]
+
+        if len(labels) != n_samples:
+            self.raise_error(
+                f"Number of labels ({len(labels)}) must match number of datapoints ({n_samples}).",
+                ValueError,
+            )
+        return [torch.tensor(lbl, dtype=dtype).flatten() for lbl in labels]
 
     def __len__(self) -> int:
         """

@@ -146,8 +146,9 @@ Estimates the linear transfer (Koopman) matrix $K(\tau) = C_0^{-1} C_\tau$ on ac
 | `lag` | `int` | `1` | Primary lag time $\tau$ (in frames) for transfer operator estimation. |
 | `lags` | `list[int] \| None` | `None` | Optional list of lag times to plot implied timescale convergence (`implied_timescales_vs_lag.png`). |
 | `n_modes` | `int` | `5` | Maximum number of slowest relaxation modes displayed and logged as metrics. |
-| `center_data` | `bool` | `False` | Mean-center the trajectory across time before estimating $C_0$ and $C_\tau$. |
-| `skip_stationary_mode` | `bool` | `True` | Exclude the stationary eigenvalue $\lambda_0 \approx 1$ when computing implied timescales $t_i = -\tau / \ln|\lambda_i|$. When `center_data: True`, the constant mode is already removed by mean-centering, so $\lambda_0$ is only skipped if $|\lambda_0| \approx 1$. Unstable modes ($|\lambda_i| > 1$) are flagged as `NaN` with a warning. |
+| `center_data` | `bool` | `False` | Mean-center the trajectory across time before estimating the transfer operator (preserving NaN lag spacing). |
+| `skip_stationary_mode` | `bool` | `True` | Exclude the trivial constant stationary eigenvalue $\lambda_0 \approx 1$ when computing implied timescales $t_i = -\tau / \ln|\lambda_i|$ on uncentered trajectories. When `center_data: True`, the constant mode is already removed by mean-centering, so genuine slow modes ($|\lambda_i| > 0.99$) are preserved. Unstable modes ($|\lambda_i| > 1$) are flagged as `NaN` with a warning. |
+| `regularization` | `float` | `0.0` | Optional Tikhonov / SVD ridge regularization strength $\alpha \ge 0$ applied when solving for the transfer matrix $K(\tau)$ via SVD least squares. |
 
 ---
 

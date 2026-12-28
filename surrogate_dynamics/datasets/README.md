@@ -97,8 +97,9 @@ datamodule_args:
 | `add_relative_index` | `bool` | `False` | If `True`, appends a linear `[0.0, 1.0]` relative time index channel to `feat_dynamic_real`. |
 | `impute_missing` | `bool` | `True` | If `True`, imputes `NaN` values in past windows using `CausalMeanImputation`; if `False`, replaces `NaN` with `fillna_value`. |
 | `fillna_value` | `float` | `0.0` | Fallback fill value for leading/future `NaN`s and right-padding. |
-| `sequence_length` | `int \| None` | `None` | Optional validation guard; if specified, must equal `context_length + prediction_length`. Auto-populated from `datareader.sequence_length`. |
-| `keep_raw_timeseries` | `bool` | `False` | When `False` (default), releases the intermediate `darts.TimeSeries` lists once `self.samples` is built (cutting RAM and `datamodule.pth` size roughly in half); `get_timeseries()` reconstructs `TimeSeries` on demand. Set `True` to retain the original `TimeSeries` objects in memory. |
+| `sequence_length` | `int \| None` | `None` | Optional validation guard; if specified, must equal `context_length + prediction_length * n_seq_per_sample`. Auto-populated from `datareader.sequence_length`. |
+| `n_seq_per_sample` | `int` | `1` | Number of consecutive forecast chunks of length `prediction_length` included in `future_target` (`future_window_length = prediction_length * n_seq_per_sample`). |
+| `keep_raw_timeseries` | `bool` | `False` | When `False` (default), releases the intermediate `darts.TimeSeries` lists once `self.samples` is built (cutting RAM and `datamodule.pth` size roughly in half); `get_timeseries()` reconstructs unpadded `TimeSeries` (preserving column names, covariates, and time index metadata) on demand, and `get_norm_data()` excludes padded/unobserved entries. Set `True` to retain the original `TimeSeries` objects in memory. |
 
 ---
 

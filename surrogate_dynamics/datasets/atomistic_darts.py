@@ -1,3 +1,4 @@
+import copy
 import inspect
 import os
 import weakref
@@ -150,9 +151,39 @@ class AtomisticDarts(DartsTimeseriesDataset):
 
         return super()._prepare_dataset(prepared_args, datareader)
 
-    _EMBEDDING_CACHE: "weakref.WeakValueDictionary[str, nn.Module]" = (
+    _EMBEDDING_CACHE: "weakref.WeakValueDictionary[Tuple[str, int, torch.dtype], nn.Module]" = (
         weakref.WeakValueDictionary()
     )
+
+    @staticmethod
+    def _compute_path_mtime_ns(abs_path: str) -> int:
+        """
+        Return a modification-time fingerprint in nanoseconds for ``abs_path``.
+
+        For run directories containing ``checkpoints/*.ckpt`` and/or
+        ``run_config.yaml``, incorporates the maximum mtime across those files
+        so overwriting a checkpoint invalidates ``_EMBEDDING_CACHE``.
+        """
+        try:
+            latest = os.stat(abs_path).st_mtime_ns
+        except OSError:
+            return 0
+        if os.path.isdir(abs_path):
+            candidates: List[str] = [os.path.join(abs_path, "run_config.yaml")]
+            ckpt_dir = os.path.join(abs_path, "checkpoints")
+            if os.path.isdir(ckpt_dir):
+                try:
+                    for fname in os.listdir(ckpt_dir):
+                        if fname.endswith(".ckpt"):
+                            candidates.append(os.path.join(ckpt_dir, fname))
+                except OSError:
+                    pass
+            for cand in candidates:
+                try:
+                    latest = max(latest, os.stat(cand).st_mtime_ns)
+                except OSError:
+                    continue
+        return latest
 
     def __init__(
         self,
@@ -391,9 +422,11 @@ class AtomisticDarts(DartsTimeseriesDataset):
         torch.nn.Module
             Resolved model in evaluation mode with frozen parameters.
         """
-        cache_key: Optional[str] = None
+        cache_key: Optional[Tuple[str, int, torch.dtype]] = None
         if isinstance(embedding_layer, (str, Path, os.PathLike)):
-            cache_key = os.path.abspath(str(embedding_layer))
+            abs_path = os.path.abspath(str(embedding_layer))
+            mtime_ns = self._compute_path_mtime_ns(abs_path)
+            cache_key = (abs_path, mtime_ns, self.dtype)
             cached = self._EMBEDDING_CACHE.get(cache_key)
             if cached is not None:
                 self._use_get_latent = hasattr(cached, "get_latent")
@@ -666,94 +699,103 @@ class AtomisticDarts(DartsTimeseriesDataset):
             f"(device={target_device}, batch_size={batch_size}, num_workers={num_workers})..."
         )
 
-        model.to(target_device)
-        try:
-            with torch.inference_mode():
-                first_item = feature_ds[0]
-                first_feat = (
-                    first_item[0] if isinstance(first_item, tuple) else first_item
+        # Avoid mutating a shared cached model's device in-place via .to().
+        if target_device != orig_device:
+            try:
+                exec_model = copy.deepcopy(model).to(target_device)
+            except Exception:
+                self.log_warn(
+                    f"Could not deepcopy {type(model).__name__} for device={target_device}; "
+                    f"embedding on original device ({orig_device}) instead."
                 )
+                exec_model = model
+                target_device = orig_device
+        else:
+            exec_model = model
 
-                # Fast batched path for tensor/NumPy feature datasets
-                if isinstance(first_feat, (torch.Tensor, np.ndarray)):
-                    try:
-                        result: Optional[np.ndarray] = None
-                        offset = 0
-                        for start in tqdm(
-                            range(0, n_frames, batch_size),
-                            desc=f"Embedding frames ({target_device.type}, bs={batch_size})",
-                            disable=not getattr(self, "verbose", True),
-                            dynamic_ncols=True,
-                        ):
-                            end = min(start + batch_size, n_frames)
-                            chunk_feats = []
-                            for i in range(start, end):
-                                item = feature_ds[i]
-                                f = item[0] if isinstance(item, tuple) else item
-                                t = (
-                                    f
-                                    if isinstance(f, torch.Tensor)
-                                    else torch.as_tensor(f, dtype=model_dtype)
-                                )
-                                if t.is_floating_point() and t.dtype != model_dtype:
-                                    t = t.to(dtype=model_dtype)
-                                chunk_feats.append(t)
-                            batch_tensor = torch.stack(chunk_feats, dim=0).to(
-                                target_device
-                            )
-                            out = self._run_model_encode(model, batch_tensor)
-                            emb_np = (
-                                out.detach()
-                                .cpu()
-                                .reshape(end - start, -1)
-                                .numpy()
-                                .astype(np_dtype, copy=False)
-                            )
-                            if result is None:
-                                result = np.empty(
-                                    (n_frames, emb_np.shape[1]), dtype=np_dtype
-                                )
-                            result[offset : offset + emb_np.shape[0]] = emb_np
-                            offset += emb_np.shape[0]
-                        if result is not None and offset == n_frames:
-                            return result
-                    except Exception as exc:
-                        self.log_warn(
-                            f"Batched tensor embedding failed ({exc}); falling back to "
-                            "sequential per-frame CPU embedding."
-                        )
+        with torch.inference_mode():
+            first_item = feature_ds[0]
+            first_feat = (
+                first_item[0] if isinstance(first_item, tuple) else first_item
+            )
 
-                # Fast batched multi-worker path for PyG graph feature datasets
-                if isinstance(first_feat, PyGData):
-                    try:
-                        return self._embed_pyg_dataset(
-                            feature_ds=feature_ds,
-                            model=model,
-                            model_dtype=model_dtype,
-                            target_device=target_device,
-                            batch_size=batch_size,
-                            num_workers=num_workers,
-                        )
-                    except Exception as exc:
-                        self.log_warn(
-                            f"Batched PyG embedding failed ({exc}); falling back to "
-                            "sequential per-frame CPU embedding."
-                        )
-
-                # Per-frame fallback on original device
-                model.to(orig_device)
-                encoded_list = [
-                    self._encode_single_item(model, feature_ds[i]).numpy()
-                    for i in tqdm(
-                        range(n_frames),
-                        desc="Embedding frames (sequential)",
+            # Fast batched path for tensor/NumPy feature datasets
+            if isinstance(first_feat, (torch.Tensor, np.ndarray)):
+                try:
+                    result: Optional[np.ndarray] = None
+                    offset = 0
+                    for start in tqdm(
+                        range(0, n_frames, batch_size),
+                        desc=f"Embedding frames ({target_device.type}, bs={batch_size})",
                         disable=not getattr(self, "verbose", True),
                         dynamic_ncols=True,
+                    ):
+                        end = min(start + batch_size, n_frames)
+                        chunk_feats = []
+                        for i in range(start, end):
+                            item = feature_ds[i]
+                            f = item[0] if isinstance(item, tuple) else item
+                            t = (
+                                f
+                                if isinstance(f, torch.Tensor)
+                                else torch.as_tensor(f, dtype=model_dtype)
+                            )
+                            if t.is_floating_point() and t.dtype != model_dtype:
+                                t = t.to(dtype=model_dtype)
+                            chunk_feats.append(t)
+                        batch_tensor = torch.stack(chunk_feats, dim=0).to(
+                            target_device
+                        )
+                        out = self._run_model_encode(exec_model, batch_tensor)
+                        emb_np = (
+                            out.detach()
+                            .cpu()
+                            .reshape(end - start, -1)
+                            .numpy()
+                            .astype(np_dtype, copy=False)
+                        )
+                        if result is None:
+                            result = np.empty(
+                                (n_frames, emb_np.shape[1]), dtype=np_dtype
+                            )
+                        result[offset : offset + emb_np.shape[0]] = emb_np
+                        offset += emb_np.shape[0]
+                    if result is not None and offset == n_frames:
+                        return result
+                except Exception as exc:
+                    self.log_warn(
+                        f"Batched tensor embedding failed ({exc}); falling back to "
+                        "sequential per-frame CPU embedding."
                     )
-                ]
-                return np.stack(encoded_list, axis=0).astype(np_dtype)
-        finally:
-            model.to(orig_device)
+
+            # Fast batched multi-worker path for PyG graph feature datasets
+            if isinstance(first_feat, PyGData):
+                try:
+                    return self._embed_pyg_dataset(
+                        feature_ds=feature_ds,
+                        model=exec_model,
+                        model_dtype=model_dtype,
+                        target_device=target_device,
+                        batch_size=batch_size,
+                        num_workers=num_workers,
+                    )
+                except Exception as exc:
+                    self.log_warn(
+                        f"Batched PyG embedding failed ({exc}); falling back to "
+                        "sequential per-frame CPU embedding."
+                    )
+
+            # Per-frame fallback on original model/device (no in-place .to())
+            encoded_list = [
+                self._encode_single_item(model, feature_ds[i]).numpy()
+                for i in tqdm(
+                    range(n_frames),
+                    desc="Embedding frames (sequential)",
+                    disable=not getattr(self, "verbose", True),
+                    dynamic_ncols=True,
+                )
+            ]
+            return np.stack(encoded_list, axis=0).astype(np_dtype)
 
     def _get_effective_sequence_length(self) -> int:
         """
@@ -763,7 +805,8 @@ class AtomisticDarts(DartsTimeseriesDataset):
             return int(self.chunk_length)
         if self.sequence_length is not None:
             return int(self.sequence_length)
-        return int(self.context_length + self.prediction_length)
+        n_seq = int(getattr(self, "n_seq_per_sample", 1) or 1)
+        return int(self.context_length + self.prediction_length * n_seq)
 
     def _reshape_sequences(
         self,

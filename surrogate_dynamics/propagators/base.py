@@ -1,6 +1,6 @@
 import sys
 from abc import ABC, abstractmethod
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import torch
 from collective_encoder.common.registry import get_module
@@ -47,10 +47,23 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
     )
 
     def __init__(self, args: Optional[Dict[str, Any]] = None, **kwargs) -> None:
+        kwargs.pop("map_location", None)
         super().__init__(args=args, **kwargs)
         self._inference_settings = dict(self.inference_settings or {})
         self._rollout_context: Optional[torch.Tensor] = None
         self._in_validation: bool = False
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if (
+            name == "losses"
+            and isinstance(value, dict)
+            and not isinstance(value, torch.nn.ModuleDict)
+            and not all(isinstance(v, torch.nn.Module) for v in value.values())
+        ):
+            modules = self.__dict__.get("_modules")
+            if modules is not None and "losses" in modules:
+                del modules["losses"]
+        super().__setattr__(name, value)
 
     def _set_propagator_metrics(self, metrics: Dict[str, Any]) -> None:
         """
@@ -189,17 +202,31 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
     def _get_param_groups(self):
         """Partition trainable parameters into decayed and no-decay AdamW groups.
 
-        Safely handles bound-method loss entries (which do not expose ``.parameters()``).
+        Excludes 1-D parameters, biases, normalization layers, and
+        :class:`torch.nn.Embedding` weights from weight decay, and safely
+        handles bound-method loss entries (which do not expose ``.parameters()``).
         """
         decay_params = []
         no_decay_params = []
         seen = set()
 
+        no_decay_param_ids = {
+            id(p)
+            for mod in self.modules()
+            if isinstance(mod, torch.nn.Embedding)
+            for p in mod.parameters(recurse=False)
+        }
+
         def _classify(name: str, param: torch.nn.Parameter) -> None:
             if not param.requires_grad or id(param) in seen:
                 return
             seen.add(id(param))
-            if param.ndim < 2 or name.endswith(".bias") or "norm" in name.lower():
+            if (
+                id(param) in no_decay_param_ids
+                or param.ndim < 2
+                or name.endswith(".bias")
+                or "norm" in name.lower()
+            ):
                 no_decay_params.append(param)
             else:
                 decay_params.append(param)
@@ -293,7 +320,8 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
 
     def _sample_next(self, raw: torch.Tensor) -> torch.Tensor:
         """
-        Sample the next step from raw output using the active likelihood model,
+        Sample the next step from raw output using the active likelihood model
+        (forwarding any ``noise_type`` / ``noise_args`` from ``inference_settings``),
         or fall back to :meth:`_default_point_prediction`.
 
         Parameters
@@ -308,6 +336,16 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
             ``(batch_size, prediction_length, target_dim)``.
         """
         if getattr(self, "likelihood", None) is not None:
+            inf = getattr(self, "inference_settings", None) or {}
+            noise_type = inf.get("noise_type")
+            noise_args = inf.get("noise_args")
+            if noise_type is not None or noise_args is not None:
+                try:
+                    return self.likelihood.sample(
+                        raw, noise_type=noise_type, noise_args=noise_args
+                    )
+                except TypeError:
+                    pass
             return self.likelihood.sample(raw)
         return self._default_point_prediction(raw)
 
@@ -478,17 +516,134 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
         """
         return meta
 
+    def _check_autoregressive_alignment(self) -> None:
+        """
+        Emit one-time warnings if stateful autoregressive evaluation rollout is
+        invoked under multi-GPU distributed evaluation (``world_size > 1``) or
+        when the DataModule window stride does not equal ``prediction_length``.
+        """
+        world_size = 1
+        trainer = getattr(self, "_trainer", None)
+        if trainer is not None:
+            world_size = max(world_size, int(getattr(trainer, "world_size", 1) or 1))
+        if (
+            torch.distributed.is_available()
+            and torch.distributed.is_initialized()
+        ):
+            try:
+                world_size = max(world_size, int(torch.distributed.get_world_size()))
+            except Exception:
+                pass
+        if world_size > 1:
+            self.log_warn(
+                "Autoregressive rollout (_forward_autoregressive) maintains stateful "
+                "sequential rollout context across batches, which is incompatible with "
+                f"multi-GPU distributed evaluation (world_size={world_size}) because "
+                "DistributedSampler shards windows across ranks. Evaluate on a single "
+                "device or set prediction_type='teacher_forced'.",
+                once=True,
+            )
+
+        dm = self._resolve_datamodule()
+        if dm is None:
+            return
+
+        stride: Optional[int] = None
+        raw_stride = getattr(dm, "stride", None)
+        if raw_stride is not None:
+            stride = int(raw_stride)
+        else:
+            readers = []
+            if getattr(dm, "datareader", None) is not None:
+                readers.append(dm.datareader)
+            if isinstance(getattr(dm, "datareaders", None), (list, tuple)):
+                readers.extend(dm.datareaders)
+            for reader in readers:
+                if not hasattr(reader, "get_processors"):
+                    continue
+                chunk_stride: Optional[int] = None
+                cg_window = 1
+                for proc in reader.get_processors():
+                    proc_id = str(getattr(proc, "_IDENTIFIER", "")).upper()
+                    if proc_id == "CHUNK" and getattr(proc, "stride", None) is not None:
+                        chunk_stride = int(proc.stride)
+                    elif proc_id == "COARSE_GRAIN":
+                        cg_window = max(1, int(getattr(proc, "cg_window", 1) or 1))
+                if chunk_stride is not None:
+                    stride = max(1, chunk_stride // cg_window)
+                    break
+
+        pred_len = int(self.get_prediction_length())
+        if stride is not None and stride != pred_len:
+            self.log_warn(
+                f"Autoregressive rollout steps by prediction_length={pred_len} per "
+                f"window, but DataModule window stride is {stride}. Rollout predictions "
+                "will not align frame-for-frame with batch future_target/labels; use "
+                f"stride={pred_len} with sequential=True or switch to "
+                "prediction_type='teacher_forced' / surrogate-dynamics-predict.",
+                once=True,
+            )
+
+    @staticmethod
+    def _resolve_dict_label_slices(
+        datamodule: Any,
+    ) -> Optional[Dict[str, Tuple[int, int]]]:
+        """
+        Inspect ``datamodule`` and its datasets for ``dict_label_slices`` metadata
+        produced when multi-column dictionary labels (such as ``TOPOLOGY``) are
+        flattened into a contiguous per-frame tensor.
+
+        Parameters
+        ----------
+        datamodule : Any
+            DataModule instance or ``None``.
+
+        Returns
+        -------
+        dict of str to tuple of (int, int) or None
+            Mapping from label key to ``(start_col, end_col)`` slice indices, or
+            ``None`` if no multi-column dictionary label metadata is present.
+        """
+        if datamodule is None:
+            return None
+        candidates = [
+            getattr(datamodule, "test_data", None),
+            (
+                datamodule.get_any_dataset()
+                if hasattr(datamodule, "get_any_dataset")
+                else None
+            ),
+            getattr(datamodule, "train_data", None),
+            getattr(datamodule, "val_data", None),
+            getattr(datamodule, "predict_data", None),
+            datamodule,
+        ]
+        for cand in candidates:
+            if cand is None:
+                continue
+            slices = getattr(cand, "dict_label_slices", None)
+            if isinstance(slices, dict) and len(slices) > 0:
+                return slices
+        return None
+
     def _reshape_future_labels(
         self,
         labels: Any,
         context_len: int,
         pred_steps: int,
         n_labels: int,
+        dict_label_slices: Optional[Dict[str, Tuple[int, int]]] = None,
     ) -> Any:
         """
         Slice and flatten future-horizon labels from sequence-shaped tensors or
         multi-column label dictionaries into frame-level tensors aligned with
         flattened ``(batch_size * pred_steps, ...)`` predictions.
+
+        When ``dict_label_slices`` is provided (e.g., from :class:`AtomisticDarts`
+        with ``TOPOLOGY`` labels) and ``labels`` is a flattened tensor whose per-frame
+        width matches the total slice width, unflattens the future-horizon slice back
+        into a dictionary ``{key: Tensor}`` so downstream test plotters receive each
+        multi-column label entry cleanly.
 
         Parameters
         ----------
@@ -500,11 +655,14 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
             Number of forecast steps per sequence.
         n_labels : int
             Number of scalar label names (used for flat tensor labels).
+        dict_label_slices : dict of str to tuple of (int, int), optional
+            Optional per-key column slices for flattened multi-column dictionary
+            labels.
 
         Returns
         -------
         Any
-            Frame-aligned labels in the same container type as ``labels``.
+            Frame-aligned labels as a tensor or dictionary keyed by label name.
         """
         seq_len = int(context_len + pred_steps)
 
@@ -539,6 +697,45 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
                     formatted[key] = val
             return formatted
 
+        if isinstance(labels, torch.Tensor) and dict_label_slices:
+            total_width = max(int(end) for _, end in dict_label_slices.values())
+            if total_width > 0:
+                batch_size = labels.shape[0]
+                fut_2d: Optional[torch.Tensor] = None
+                if (
+                    labels.ndim == 3
+                    and labels.shape[1] >= seq_len
+                    and labels.shape[-1] == total_width
+                ):
+                    fut_2d = labels[:, context_len:seq_len, :].reshape(-1, total_width)
+                elif (
+                    labels.ndim == 2
+                    and seq_len > 0
+                    and labels.shape[1] == seq_len * total_width
+                ):
+                    labels_3d = labels.reshape(batch_size, seq_len, total_width)
+                    fut_2d = labels_3d[:, context_len:seq_len, :].reshape(
+                        -1, total_width
+                    )
+                elif (
+                    labels.ndim == 2
+                    and pred_steps > 0
+                    and labels.shape[1] == pred_steps * total_width
+                ):
+                    fut_2d = labels.reshape(-1, total_width)
+                elif labels.ndim == 2 and labels.shape[1] == total_width:
+                    fut_2d = labels
+
+                if fut_2d is not None:
+                    unflattened: Dict[str, torch.Tensor] = {}
+                    for key, (start, end) in dict_label_slices.items():
+                        s_idx, e_idx = int(start), int(end)
+                        if e_idx - s_idx == 1:
+                            unflattened[str(key)] = fut_2d[:, s_idx]
+                        else:
+                            unflattened[str(key)] = fut_2d[:, s_idx:e_idx]
+                    return unflattened
+
         if isinstance(labels, torch.Tensor) and n_labels > 0:
             batch_size = labels.shape[0]
             if labels.ndim == 3 and labels.shape[1] >= seq_len:
@@ -558,6 +755,7 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
 
         Automatically injects ``embedding_model`` and ``datamodule`` from the
         active DataModule when required or accepted by a configured test plotter.
+        Safe to invoke multiple times across repeated ``test()`` calls.
         """
         self._rollout_context = None
         dm = self._resolve_datamodule()
@@ -584,7 +782,13 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
         )
 
         updated_plotters = []
-        for name, args in self.test_plotters:
+        for entry in self.test_plotters:
+            if not isinstance(entry, tuple):
+                if dm is not None and hasattr(entry, "datamodule"):
+                    entry.datamodule = dm
+                updated_plotters.append(entry)
+                continue
+            name, args = entry
             plotter_args = (args or {}).copy()
             try:
                 plotter_cls = get_module("testplotters", name)
@@ -620,7 +824,8 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
     ) -> None:
         """
         Format sequence predictions, latents, and future horizon labels into 2-D
-        frame-level tensors before forwarding to test plotters.
+        frame-level tensors with aligned row counts before forwarding to test
+        plotters.
 
         Parameters
         ----------
@@ -646,17 +851,27 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
             if (isinstance(output, torch.Tensor) and output.ndim == 3)
             else int(self.get_prediction_length())
         )
+        dict_label_slices = self._resolve_dict_label_slices(dm)
 
         labels = self._reshape_future_labels(
             labels=labels,
             context_len=context_len,
             pred_steps=pred_steps,
             n_labels=n_labels,
+            dict_label_slices=dict_label_slices,
         )
 
         if isinstance(output, torch.Tensor) and output.ndim == 3:
             output = output.reshape(-1, output.shape[-1])
         if isinstance(latent, torch.Tensor) and latent.ndim == 3:
+            if pred_steps > 0 and latent.shape[1] != pred_steps:
+                if latent.shape[1] > pred_steps:
+                    latent = latent[:, -pred_steps:, :]
+                else:
+                    pad_n = pred_steps - latent.shape[1]
+                    latent = torch.cat(
+                        [latent, latent[:, -1:, :].expand(-1, pad_n, -1)], dim=1
+                    )
             latent = latent.reshape(-1, latent.shape[-1])
 
         plot_meta = self._prepare_plot_meta(meta)
@@ -737,6 +952,8 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
         ValueError
             If ``warmup`` tensor dimensions or length do not match requirements.
         """
+        if int(n_steps) < 0:
+            raise ValueError(f"n_steps must be non-negative, got {n_steps}.")
         if warmup.ndim == 2:
             warmup = warmup.unsqueeze(0)
         elif warmup.ndim != 3:

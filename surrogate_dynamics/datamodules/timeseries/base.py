@@ -181,6 +181,10 @@ class BaseTimeseriesDataModule(BaseDataModule, ABC):
             self.prediction_length = self.output_chunk_length
 
         n_seq = int(getattr(self, "n_seq_per_sample", 1) or 1)
+        if n_seq < 1:
+            self.raise_error(
+                f"'n_seq_per_sample' must be a positive integer >= 1, got {n_seq}."
+            )
         has_chunks = (
             getattr(self, "input_chunk_length", None) is not None
             and getattr(self, "output_chunk_length", None) is not None
@@ -221,6 +225,7 @@ class BaseTimeseriesDataModule(BaseDataModule, ABC):
             "ATOMISTIC_DARTS",
         ):
             self.dataset_args.setdefault("sequence_length", self.sequence_length)
+            self.dataset_args.setdefault("n_seq_per_sample", n_seq)
             if getattr(self, "input_chunk_length", None) is not None:
                 if (
                     "context_length" not in self.dataset_args
@@ -233,6 +238,37 @@ class BaseTimeseriesDataModule(BaseDataModule, ABC):
                     and "output_chunk_length" not in self.dataset_args
                 ):
                     self.dataset_args["prediction_length"] = self.output_chunk_length
+
+    def _deduplicate_embedding_models(self) -> None:
+        """
+        Share a single ``embedding_model`` instance across split datasets
+        (``train_data``, ``val_data``, ``test_data``, ``predict_data``) when
+        they were loaded from the same checkpoint source and floating-point
+        dtype so ``datamodule.pth`` serializes encoder weights only once.
+
+        Distinct in-memory encoder instances (without a filesystem source) are
+        keyed by object identity ``id(emb)`` and are never collapsed together.
+        """
+        from surrogate_dynamics.utils import get_model_dtype
+
+        seen_by_key: Dict[Any, Any] = {}
+        for attr in ("train_data", "val_data", "test_data", "predict_data"):
+            ds = getattr(self, attr, None)
+            if ds is None or isinstance(ds, list):
+                continue
+            emb = getattr(ds, "embedding_model", None)
+            if emb is None:
+                continue
+            src = getattr(ds, "_embedding_layer_source", None)
+            if src is not None:
+                emb_dtype = get_model_dtype(emb)
+                key: Any = ("source", src, emb_dtype)
+            else:
+                key = ("id", id(emb))
+            if key in seen_by_key:
+                ds.embedding_model = seen_by_key[key]
+            else:
+                seen_by_key[key] = emb
 
 
 class TimeseriesDataModule(BaseTimeseriesDataModule):
@@ -291,8 +327,15 @@ class TimeseriesDataModule(BaseTimeseriesDataModule):
         self._resolve_sequence_length(inject_into_datareader=True)
         self._initialize_datareader()
 
+        total_frames = self.datareader.get_total_frames()
         if self.max_datapoints is None:
-            self.max_datapoints = self.datareader.get_total_frames()
+            self.max_datapoints = total_frames
+        elif self.max_datapoints > total_frames:
+            self.log_warn(
+                f"max_datapoints ({self.max_datapoints}) exceeds available datapoints "
+                f"({total_frames}) in datareader; clamping to {total_frames}."
+            )
+            self.max_datapoints = total_frames
 
         if self.test_size > 0 and self.test_full_dataset:
             self.raise_error("test_size and test_full_dataset are mutually exclusive")
@@ -339,28 +382,6 @@ class TimeseriesDataModule(BaseTimeseriesDataModule):
         """
         return self._resolve_prediction_length()
 
-    def _deduplicate_embedding_models(self) -> None:
-        """
-        Share a single ``embedding_model`` instance across split datasets
-        (``train_data``, ``val_data``, ``test_data``, ``predict_data``) when
-        they were loaded from the same source so ``datamodule.pth`` serializes
-        the encoder weights only once.
-        """
-        seen_by_source: Dict[Any, Any] = {}
-        for attr in ("train_data", "val_data", "test_data", "predict_data"):
-            ds = getattr(self, attr, None)
-            if ds is None or isinstance(ds, list):
-                continue
-            emb = getattr(ds, "embedding_model", None)
-            if emb is None:
-                continue
-            src = getattr(ds, "_embedding_layer_source", None)
-            key = ("source", src) if src is not None else ("type", type(emb))
-            if key in seen_by_source:
-                ds.embedding_model = seen_by_source[key]
-            else:
-                seen_by_source[key] = emb
-
     def _initialize_datareader(self) -> None:
         """
         Instantiate the configured time-series datareader.
@@ -369,6 +390,10 @@ class TimeseriesDataModule(BaseTimeseriesDataModule):
         args = self.datareader_args.copy()
         if self.max_datapoints is not None:
             args["n_datapoints"] = self.max_datapoints
+        if self.non_readability_tolerance is not None:
+            args.setdefault(
+                "non_readability_tolerance", self.non_readability_tolerance
+            )
         self.datareader = datareader_cls(
             args=args,
             **self.get_run_args()
@@ -451,7 +476,7 @@ class TimeseriesDataModule(BaseTimeseriesDataModule):
         )
 
         self.log_info("Reading time-series data and labels...")
-        trajs, labels = self.datareader.read_trajectory(
+        trajs, labels = self.datareader.read(
             indices=[
                 self.train_indices,
                 self.val_indices,
@@ -546,5 +571,6 @@ class TimeseriesDataModule(BaseTimeseriesDataModule):
         )
         self.log_msg(f"Datapoint shape: {self.datapoint_shape}")
 
+        self._deduplicate_embedding_models()
         self._check_batch_sizes()
         self.release_reader_memory()

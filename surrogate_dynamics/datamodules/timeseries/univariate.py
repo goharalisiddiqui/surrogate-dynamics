@@ -24,8 +24,13 @@ class UnivariateTimeseriesDataModule(TimeseriesDataModule):
         self, trajs: Tuple[np.ndarray, ...]
     ) -> Tuple[np.ndarray, ...]:
         processed = []
+        seq_len = int(getattr(self, "sequence_length", 0) or 0)
         for split_traj in trajs:
             arr = np.asarray(split_traj)
+            if arr.size == 0 or arr.shape[0] == 0:
+                t_dim = arr.shape[1] if arr.ndim >= 2 else seq_len
+                processed.append(np.empty((0, t_dim, 1), dtype=arr.dtype))
+                continue
             if arr.ndim == 2:
                 arr = arr[:, :, np.newaxis]
 

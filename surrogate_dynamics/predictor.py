@@ -1,6 +1,5 @@
 import contextlib
 import os
-import shutil
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import collective_encoder.ce_run_base as crb
@@ -69,6 +68,25 @@ def validate_plotters_for_prediction(test_plotters: Union[dict, list, None]) -> 
                 f"'labels_selection' or use 'pred_selection' / 'latents_selection'."
             )
 
+        decoded_values = args.get("decoded_values")
+        decoded_entries: List[Dict[str, Any]] = []
+        if isinstance(decoded_values, list):
+            decoded_entries = [e for e in decoded_values if isinstance(e, dict)]
+        elif isinstance(decoded_values, dict):
+            decoded_entries = [decoded_values]
+        for entry in decoded_entries:
+            src_dict = str(
+                entry.get("source_dict", entry.get("source", ""))
+            ).strip().lower()
+            if src_dict == "labels":
+                raise ValueError(
+                    f"Test plotter '{name}' has 'decoded_values' referencing "
+                    f"source_dict='labels', but 'predictor' generates a free-running "
+                    f"rollout without ground-truth labels. Ground-truth labels are "
+                    f"unavailable during prediction. Please use source_dict='pred' "
+                    f"or 'latent' instead."
+                )
+
         for k, v in args.items():
             if isinstance(v, dict):
                 for sub_k, sub_v in v.items():
@@ -130,10 +148,10 @@ def prepare_prediction_config(
 
     run_dir = metargs["run_dir"]
     run_config_target = os.path.join(run_dir, "run_config.yaml")
-    if config_path and os.path.isfile(config_path):
-        shutil.copy2(config_path, run_config_target)
-    else:
-        with open(run_config_target, "w") as f:
+    with open(run_config_target, "w", encoding="utf-8") as f:
+        try:
+            yaml.safe_dump(config, f, sort_keys=False)
+        except yaml.representer.RepresenterError:
             yaml.dump(config, f)
 
     return config, metargs
@@ -247,6 +265,44 @@ def _prepare_likelihood_args_for_prediction(
     return resolved
 
 
+def _resolve_ckpt_run_config_dir(load_path: str) -> Optional[str]:
+    """
+    Safely resolve the run directory containing ``run_config.yaml`` for a
+    model run directory or ``.ckpt`` file.
+
+    For a ``.ckpt`` file, only checks the grandparent directory when the
+    checkpoint resides inside a ``checkpoints/`` subdirectory; standalone
+    ``.ckpt`` files only check their immediate parent directory so unrelated
+    grandparent ``run_config.yaml`` files are never accidentally loaded.
+
+    Parameters
+    ----------
+    load_path : str
+        Path to a run directory or ``.ckpt`` checkpoint file.
+
+    Returns
+    -------
+    str or None
+        Directory path containing ``run_config.yaml``, or ``None`` if absent.
+    """
+    abs_path = os.path.abspath(load_path)
+    if os.path.isdir(abs_path):
+        return (
+            abs_path
+            if os.path.isfile(os.path.join(abs_path, "run_config.yaml"))
+            else None
+        )
+    if os.path.isfile(abs_path) and abs_path.endswith(".ckpt"):
+        parent = os.path.dirname(abs_path)
+        if os.path.basename(parent) == "checkpoints":
+            grandparent = os.path.dirname(parent)
+            if os.path.isfile(os.path.join(grandparent, "run_config.yaml")):
+                return grandparent
+        if os.path.isfile(os.path.join(parent, "run_config.yaml")):
+            return parent
+    return None
+
+
 def _resolve_predictor_precision(
     config: Dict[str, Any],
 ) -> Tuple[str, str, torch.dtype]:
@@ -268,14 +324,10 @@ def _resolve_predictor_precision(
     if spec is None:
         load_path = config.get("load_model") or config.get("load_network")
         if load_path:
-            run_config_dir = (
-                os.path.dirname(os.path.dirname(load_path))
-                if (os.path.isfile(load_path) and load_path.endswith(".ckpt"))
-                else load_path
-            )
-            run_config_file = os.path.join(run_config_dir, "run_config.yaml")
-            if os.path.isfile(run_config_file):
-                with open(run_config_file, "r") as f:
+            run_config_dir = _resolve_ckpt_run_config_dir(load_path)
+            if run_config_dir is not None:
+                run_config_file = os.path.join(run_config_dir, "run_config.yaml")
+                with open(run_config_file, "r", encoding="utf-8") as f:
                     loaded_cfg = yaml.safe_load(f) or {}
                 spec = loaded_cfg.get("precision", None)
     name, pl_prec, model_dtype = crb.resolve_precision(
@@ -333,12 +385,14 @@ def load_model_for_prediction(
             torch.set_float32_matmul_precision("high")
 
         load_path = config.get("load_model") or config.get("load_network")
+        load_metargs = {
+            k: v for k, v in (metargs or {}).items() if k != "map_location"
+        }
 
         if load_path:
             # Determine checkpoint file
             if os.path.isfile(load_path) and load_path.endswith(".ckpt"):
                 nn_ckpt = load_path
-                run_config_dir = os.path.dirname(os.path.dirname(load_path))
             else:
                 ckpt_path = os.path.join(load_path, "checkpoints")
                 if not os.path.isdir(ckpt_path):
@@ -356,29 +410,35 @@ def load_model_for_prediction(
                         break
                 else:
                     nn_ckpt = os.path.join(ckpt_path, potential_ckpts[0])
-                run_config_dir = load_path
 
-            # Determine model type
-            run_config_file = os.path.join(run_config_dir, "run_config.yaml")
-            if os.path.isfile(run_config_file):
-                with open(run_config_file, "r") as f:
+            # Determine model type safely (avoid reading unrelated grandparent configs)
+            run_config_dir = _resolve_ckpt_run_config_dir(load_path)
+            if run_config_dir is not None:
+                run_config_file = os.path.join(run_config_dir, "run_config.yaml")
+                with open(run_config_file, "r", encoding="utf-8") as f:
                     loaded_config = yaml.safe_load(f) or {}
-                nn_type = loaded_config.get("network_type") or loaded_config.get(
-                    "model_type"
+                nn_type = (
+                    loaded_config.get("network_type")
+                    or loaded_config.get("model_type")
+                    or config.get("network_type")
+                    or config.get("model_type")
                 )
             else:
                 nn_type = config.get("network_type") or config.get("model_type")
 
             if nn_type is None:
                 raise ValueError(
-                    f"Could not determine model type from checkpoint directory {run_config_dir}."
+                    f"Could not determine model type from checkpoint '{load_path}'. "
+                    "Specify 'model_type' or 'network_type' in the predictor config."
                 )
 
             nn_cls = get_module("models", nn_type)
             ckpt_data = torch.load(
-                nn_ckpt, weights_only=False, map_location=torch.device("cpu")
+                nn_ckpt, weights_only=False, map_location=device
             )
-            nn_args_saved = ckpt_data["hyper_parameters"]["args"]
+            nn_args_saved = dict(
+                ckpt_data.get("hyper_parameters", {}).get("args", {})
+            )
 
             # Force autoregressive prediction type
             nn_args_saved["prediction_type"] = "autoregressive"
@@ -392,9 +452,36 @@ def load_model_for_prediction(
                     nn_args_saved[k] = v
 
             nn_args = nn_cls.extract_args_from_datamodule(dm, nn_args_saved)
-            model = nn_cls.load_from_checkpoint(
-                nn_ckpt, args=nn_args, map_location=device, **metargs
-            )
+
+            # Instantiate and populate weights from already-loaded ckpt_data (single torch.load)
+            has_loading_flag = hasattr(nn_cls, "_LOADING_FROM_CHECKPOINT")
+            prev_loading_flag = getattr(nn_cls, "_LOADING_FROM_CHECKPOINT", False)
+            if has_loading_flag:
+                nn_cls._LOADING_FROM_CHECKPOINT = True
+            try:
+                model = nn_cls(args=nn_args, **load_metargs)
+            finally:
+                if has_loading_flag:
+                    nn_cls._LOADING_FROM_CHECKPOINT = prev_loading_flag
+
+            if hasattr(model, "on_load_checkpoint"):
+                model.on_load_checkpoint(ckpt_data)
+            state_dict = ckpt_data.get("state_dict", ckpt_data)
+            if isinstance(state_dict, dict):
+                model_keys = set(model.state_dict().keys())
+                if any(
+                    k.startswith("model.") and k not in model_keys
+                    for k in state_dict
+                ):
+                    state_dict = {
+                        (
+                            k.removeprefix("model.")
+                            if k.startswith("model.") and k not in model_keys
+                            else k
+                        ): v
+                        for k, v in state_dict.items()
+                    }
+                model.load_state_dict(state_dict, strict=False)
         else:
             nn_type = config.get("network_type") or config.get("model_type")
             if nn_type is None:
@@ -417,7 +504,16 @@ def load_model_for_prediction(
             # Force autoregressive prediction type
             nn_args["prediction_type"] = "autoregressive"
             nn_args = nn_cls.extract_args_from_datamodule(dm, nn_args)
-            model = nn_cls(args=nn_args, **metargs)
+            model = nn_cls(args=nn_args, **load_metargs)
+
+        # Populate normalization buffers before computing 'auto' variance statistics
+        if (
+            getattr(model, "normIn", False)
+            and not getattr(model, "normSet", True)
+            and dm is not None
+            and hasattr(model, "set_norm")
+        ):
+            model.set_norm(dm)
 
         # Apply likelihood override if specified in config
         if config.get("likelihood") is not None:
@@ -606,11 +702,39 @@ def _tensor_to_numpy(tensor: torch.Tensor) -> np.ndarray:
     return t.numpy()
 
 
-def predict() -> None:
+def _to_yaml_serializable(val: Any) -> Any:
+    """Recursively convert tensors and NumPy scalars/arrays to YAML-safe Python types."""
+    if isinstance(val, torch.Tensor):
+        return val.item() if val.ndim == 0 else val.detach().cpu().tolist()
+    if isinstance(val, np.generic):
+        return val.item()
+    if isinstance(val, np.ndarray):
+        return val.tolist()
+    if isinstance(val, dict):
+        return {str(k): _to_yaml_serializable(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [_to_yaml_serializable(x) for x in val]
+    return val
+
+
+def predict(config_path: Optional[str] = None, debug: bool = False) -> Dict[str, Any]:
     """
     Execute an arbitrary-length autoregressive prediction rollout and evaluate plotters.
+
+    Parameters
+    ----------
+    config_path : str, optional
+        Path to the predictor YAML configuration file. When ``None``, parsed from
+        CLI arguments.
+    debug : bool, default False
+        Whether to enable debug overrides.
+
+    Returns
+    -------
+    dict of str to Any
+        YAML-serializable dictionary of collected test plotter metrics.
     """
-    config, metargs = prepare_prediction_config()
+    config, metargs = prepare_prediction_config(config_path=config_path, debug=debug)
     run_dir = metargs["run_dir"]
     precision_name, pl_precision, model_dtype = _resolve_predictor_precision(config)
     device = _resolve_predictor_device(config)
@@ -665,7 +789,10 @@ def predict() -> None:
             chunk_meta: Dict[str, Any] = {}
             if species_id is not None:
                 chunk_meta["species_id"] = torch.full(
-                    (chunk_2d.shape[0],), species_id, dtype=torch.long
+                    (chunk_2d.shape[0],),
+                    species_id,
+                    dtype=torch.long,
+                    device=chunk_2d.device,
                 )
             model._plot_test_batch(
                 inp=chunk_2d,
@@ -718,6 +845,14 @@ def predict() -> None:
     print("[Predictor] Rollout finished; finalizing test plotters...", flush=True)
     model._plot_test_finish()
 
+    # Persist test plotter metrics to metrics.yaml
+    plotter_metrics: Dict[str, Any] = {}
+    if hasattr(model, "get_test_plotter_metrics"):
+        plotter_metrics = _to_yaml_serializable(model.get_test_plotter_metrics() or {})
+    metrics_path = os.path.join(run_dir, "metrics.yaml")
+    with open(metrics_path, "w", encoding="utf-8") as f:
+        yaml.safe_dump(plotter_metrics, f, sort_keys=False)
+
     # Save trajectories to disk
     pred_path = os.path.join(run_dir, "prediction.npy")
     warmup_path = os.path.join(run_dir, "warmup.npy")
@@ -726,9 +861,11 @@ def predict() -> None:
 
     print(
         f"[Predictor] Completed rollout of {predict_steps} steps. "
-        f"Saved prediction to {pred_path} and warmup to {warmup_path}.",
+        f"Saved prediction to {pred_path}, warmup to {warmup_path}, "
+        f"and metrics to {metrics_path}.",
         flush=True,
     )
+    return plotter_metrics
 
 
 def main() -> None:

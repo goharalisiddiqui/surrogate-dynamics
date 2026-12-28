@@ -1,7 +1,7 @@
 import importlib
 import inspect
 import pkgutil
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, Optional, Union, cast
 
 from collective_encoder.common.registry import available, get_module
 from darts.utils.likelihood_models.torch import TorchLikelihood
@@ -10,31 +10,27 @@ import surrogate_dynamics.likelihoods  # noqa: F401 - ensure "likelihoods" plugi
 
 _DEFAULT_ARGS: Dict[str, Dict[str, Any]] = {
     "Gaussian": {
-        "prior_mu": 0.0,
-        "prior_sigma": 1.0,
-        "prior_strength": 0.5,
+        "prior_mu": None,
+        "prior_sigma": None,
         "beta_nll": 0.0,
     },
     "ModifiedGaussian": {
-        "prior_mu": 0.0,
-        "prior_sigma": 1.0,
-        "prior_strength": 0.5,
+        "prior_mu": None,
+        "prior_sigma": None,
         "beta_nll": 0.0,
     },
     "MODIFIED_GAUSSIAN": {
-        "prior_mu": 0.0,
-        "prior_sigma": 1.0,
-        "prior_strength": 0.5,
+        "prior_mu": None,
+        "prior_sigma": None,
         "beta_nll": 0.0,
     },
     "ModifiedGaussianLikelihood": {
-        "prior_mu": 0.0,
-        "prior_sigma": 1.0,
-        "prior_strength": 0.5,
+        "prior_mu": None,
+        "prior_sigma": None,
         "beta_nll": 0.0,
     },
-    "Laplace": {"prior_mu": 0.0, "prior_b": 1.0, "prior_strength": 0.5},
-    "LogNormal": {"prior_mu": 0.0, "prior_sigma": 1.0, "prior_strength": 0.5},
+    "Laplace": {"prior_mu": None, "prior_b": None},
+    "LogNormal": {"prior_mu": None, "prior_sigma": None},
     "Quantile": {"quantiles": [0.1, 0.5, 0.9]},
     "ModifiedQuantile": {"quantiles": [0.1, 0.5, 0.9]},
     "MODIFIED_QUANTILE": {"quantiles": [0.1, 0.5, 0.9]},
@@ -68,11 +64,11 @@ def _find_likelihood_class(likelihood_name: str) -> type:
     """
     reg_names = available("likelihoods")
     if likelihood_name in reg_names:
-        return get_module("likelihoods", likelihood_name)
+        return cast(type, get_module("likelihoods", likelihood_name))
 
     upper_map = {k.upper(): k for k in reg_names}
     if likelihood_name.upper() in upper_map:
-        return get_module("likelihoods", upper_map[likelihood_name.upper()])
+        return cast(type, get_module("likelihoods", upper_map[likelihood_name.upper()]))
 
     # Dynamic search across surrogate_dynamics.likelihoods submodules
     sd_pkg = importlib.import_module("surrogate_dynamics.likelihoods")
@@ -155,7 +151,7 @@ def likelihood_resolver(
 
     likelihood_class = _find_likelihood_class(str(likelihood_name))
 
-    sig = inspect.signature(likelihood_class.__init__)
+    sig = inspect.signature(likelihood_class)
     param_names = set(sig.parameters.keys())
     accepts_var_kw = any(
         p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
@@ -163,8 +159,9 @@ def likelihood_resolver(
 
     init_kwargs = _DEFAULT_ARGS_CASEFOLD.get(str(likelihood_name).upper(), {}).copy()
     for k, v in merged_args.items():
-        if v is not None or k not in init_kwargs:
-            init_kwargs[k] = v
+        if k == "quantiles" and v is None:
+            continue
+        init_kwargs[k] = v
 
     if "args" in param_names:
         # Pass likelihood_args as args to the likelihood class when it is initialized

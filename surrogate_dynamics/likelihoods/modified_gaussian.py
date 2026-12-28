@@ -1,4 +1,5 @@
 import os
+import warnings
 from typing import Any, Dict, Optional, Tuple, Union
 
 import numpy as np
@@ -158,13 +159,15 @@ def variance_by_dimension_mean(
         raise ValueError(
             f"Mu data shape {mu_data.shape} does not match model output shape {mu.shape}"
         )
+    if scale_factor == 0.0:
+        return mu
 
-    mu_scaled = np.clip(mu_data * scale_factor, a_min=1e-6, a_max=None)
+    mu_scaled = np.clip(mu_data * scale_factor, a_min=0.0, a_max=None)
     sig = torch.sqrt(
         torch.from_numpy(mu_scaled.copy()).to(device=mu.device, dtype=mu.dtype)
     )
 
-    return torch.normal(mu, sig)
+    return torch.normal(mu, sig.expand_as(mu))
 
 
 def variance_by_dimension_sample(
@@ -215,17 +218,26 @@ def variance_by_dimension_sample(
         raise ValueError(
             f"Mu data shape {mu_data.shape} does not match model output shape {mu.shape}"
         )
+    if scale_factor == 0.0:
+        return mu
 
     # var_data stores the variance of the per-dimension variance (var_of_var);
-    # np.random.normal expects standard deviation (scale = sqrt(var_of_var)).
+    # normal sampling expects standard deviation (scale = sqrt(var_of_var)).
     std_of_var = np.sqrt(np.clip(var_data, 0.0, None))
-    var = np.random.normal(mu_data, std_of_var) * scale_factor
-    var = np.clip(var, a_min=1e-6, a_max=None)  # Ensure variance is positive
+    seed = args.get("seed")
+    if seed is not None:
+        rng = np.random.default_rng(int(seed))
+        sampled_var = rng.normal(mu_data, std_of_var)
+    else:
+        sampled_var = np.random.normal(mu_data, std_of_var)
+    var = np.clip(sampled_var * scale_factor, a_min=0.0, a_max=None)
     sig = torch.sqrt(
-        torch.from_numpy(var).to(device=mu.device, dtype=mu.dtype)
+        torch.from_numpy(np.asarray(var, dtype=np.float64)).to(
+            device=mu.device, dtype=mu.dtype
+        )
     )
 
-    return torch.normal(mu, sig)
+    return torch.normal(mu, sig.expand_as(mu))
 
 
 _REGISTRY = {
@@ -276,6 +288,14 @@ class ModifiedGaussianLikelihood(GaussianLikelihood):
             prior_strength=prior_strength,
             beta_nll=beta_nll,
         )
+        unknown_kwargs = sorted(set(kwargs.keys()) - {"noise"})
+        if unknown_kwargs:
+            warnings.warn(
+                f"Unrecognized keyword argument(s) {unknown_kwargs} passed to "
+                f"{type(self).__name__}.",
+                UserWarning,
+                stacklevel=2,
+            )
         self.args = dict(args or {})
         noise_cfg = self.args.get("noise")
         if noise_cfg is None and "noise" in kwargs:

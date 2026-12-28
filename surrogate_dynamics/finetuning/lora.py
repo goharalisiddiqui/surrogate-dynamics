@@ -1,9 +1,13 @@
+import logging
 import math
+import warnings
 from typing import Any, Dict, List, Optional, Sequence, Union
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+_log = logging.getLogger(__name__)
 
 DEFAULT_LORA_TARGET_MODULES: List[str] = [
     "q_proj",
@@ -189,8 +193,12 @@ class LoRALinear(nn.Module):
                 (x.device.type == "cuda" and torch.is_autocast_enabled())
                 or (x.device.type == "cpu" and torch.is_autocast_cpu_enabled())
             )
-        if not autocast_active and x.is_floating_point() and x.dtype != target_dtype:
-            x = x.to(dtype=target_dtype)
+        if x.is_floating_point() and x.dtype != target_dtype:
+            # Outside autocast, always align input dtype to base weights.
+            # Under bf16/fp16 autocast, PyTorch does not downcast float64, so
+            # float64 inputs must still be cast to target_dtype to avoid matmul crashes.
+            if not autocast_active or x.dtype == torch.float64:
+                x = x.to(dtype=target_dtype)
 
         base_out: torch.Tensor = self.base_layer(x)
         if self.merged:
@@ -363,29 +371,51 @@ def apply_lora_to_module(
             else list(trainable_modules)
         )
         replaced_set = set(linear_targets)
+        matched_specs: set[str] = set()
+        colliding_specs: set[str] = set()
         for name, submodule in module.named_modules():
-            if (
-                not name
-                or name in replaced_set
-                or isinstance(submodule, LoRALinear)
-            ):
+            if not name:
                 continue
-            if any(
-                name == str(t).strip()
-                or name.endswith(f".{str(t).strip()}")
+            matching_for_name = [
+                str(t).strip()
                 for t in trainable_list
-            ):
-                # Unfreeze parameters that do not belong to a wrapped LoRALinear.base_layer
-                lora_base_params = {
-                    id(p)
-                    for m in submodule.modules()
-                    if isinstance(m, LoRALinear)
-                    for p in m.base_layer.parameters()
-                }
-                for param in submodule.parameters():
-                    if id(param) not in lora_base_params:
-                        param.requires_grad = True
-                unfrozen_modules.append(name)
+                if name == str(t).strip() or name.endswith(f".{str(t).strip()}")
+            ]
+            if not matching_for_name:
+                continue
+            if name in replaced_set or isinstance(submodule, LoRALinear):
+                colliding_specs.update(matching_for_name)
+                continue
+            matched_specs.update(matching_for_name)
+            # Unfreeze parameters that do not belong to a wrapped LoRALinear.base_layer
+            lora_base_params = {
+                id(p)
+                for m in submodule.modules()
+                if isinstance(m, LoRALinear)
+                for p in m.base_layer.parameters()
+            }
+            for param in submodule.parameters():
+                if id(param) not in lora_base_params:
+                    param.requires_grad = True
+            unfrozen_modules.append(name)
+
+        for raw_spec in trainable_list:
+            spec = str(raw_spec).strip()
+            if spec in colliding_specs and spec not in matched_specs:
+                msg = (
+                    f"trainable_modules entry '{spec}' collided with LoRA-wrapped "
+                    f"layer(s) in {type(module).__name__} and was skipped to keep "
+                    "LoRA base weights frozen."
+                )
+                _log.warning(msg)
+                warnings.warn(msg, UserWarning, stacklevel=2)
+            elif spec not in matched_specs and spec not in colliding_specs:
+                msg = (
+                    f"trainable_modules entry '{spec}' matched no submodules in "
+                    f"{type(module).__name__}."
+                )
+                _log.warning(msg)
+                warnings.warn(msg, UserWarning, stacklevel=2)
 
     trainable_params = sum(
         p.numel() for p in module.parameters() if p.requires_grad

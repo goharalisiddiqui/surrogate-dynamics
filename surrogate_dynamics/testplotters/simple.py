@@ -1,6 +1,6 @@
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -184,10 +184,19 @@ class TimeseriesSimplePlotter(SimplePlotter):
 
     def collection_list(self) -> List[str]:
         cols = list(super().collection_list())
-        for block in getattr(self, "_resolved_decoded_blocks", []):
-            if block["source_dict"] == "data" and "data" not in cols:
-                cols.append("data")
+        if "data" not in cols:
+            cols.insert(0, "data")
         return cols
+
+    @staticmethod
+    def _species_ids_cache_key(
+        species_ids: Optional[np.ndarray],
+    ) -> Tuple[Any, ...]:
+        """Return a hashable cache key uniquely representing ``species_ids``."""
+        if species_ids is None:
+            return (None,)
+        arr = np.asarray(species_ids, dtype=np.int64).ravel()
+        return (int(arr.size), arr.tobytes())
 
     @classmethod
     def get_compatible_datamodules(cls) -> List[str]:
@@ -414,8 +423,17 @@ class TimeseriesSimplePlotter(SimplePlotter):
             device = torch.device("cpu")
 
         pred_tensor = torch.as_tensor(pred, dtype=model_dtype, device=device)
-        if pred_tensor.ndim > 2:
+        if pred_tensor.ndim == 0:
+            pred_tensor = pred_tensor.reshape(1, 1)
+        elif pred_tensor.ndim == 1:
+            if pred_tensor.numel() == 0:
+                return None
+            pred_tensor = pred_tensor.unsqueeze(0)
+        elif pred_tensor.ndim > 2:
             pred_tensor = pred_tensor.reshape(-1, pred_tensor.shape[-1])
+
+        if pred_tensor.shape[0] == 0:
+            return None
 
         sid_tensor = None
         if species_ids is not None and len(species_ids) > 0:
@@ -427,7 +445,13 @@ class TimeseriesSimplePlotter(SimplePlotter):
         has_get_decoded = hasattr(model, "get_decoded")
         if has_get_decoded:
             sig = inspect.signature(model.get_decoded)
-            accepts_species = sid_tensor is not None and "species_id" in sig.parameters
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            )
+            accepts_species = sid_tensor is not None and (
+                "species_id" in sig.parameters or has_var_kw
+            )
 
         n_frames = int(pred_tensor.shape[0])
         chunk_size = max(1, int(batch_size or self.decode_batch_size or n_frames or 1))
@@ -758,10 +782,15 @@ class TimeseriesSimplePlotter(SimplePlotter):
         raw_sids = self._extract_species_ids(data=data, labels=labels, meta=meta)
         self._last_decoded_pred = None
         self._last_decoded_pred_id = None
+        self._last_decoded_pred_key = None
         if self.pred_selection is not None:
             decoded_pred = self._decode_predictions(pred, species_ids=raw_sids)
             self._last_decoded_pred = decoded_pred
             self._last_decoded_pred_id = id(pred)
+            self._last_decoded_pred_key = (
+                id(pred),
+                self._species_ids_cache_key(raw_sids),
+            )
         else:
             decoded_pred = pred
         prepared_labels = self._prepare_labels_for_selection(labels)
@@ -770,6 +799,7 @@ class TimeseriesSimplePlotter(SimplePlotter):
         has_selections = has_decoded_blocks or any(
             sel is not None
             for sel in (
+                self.data_selection,
                 self.labels_selection,
                 self.latents_selection,
                 self.pred_selection,
@@ -778,6 +808,9 @@ class TimeseriesSimplePlotter(SimplePlotter):
         )
         if has_selections:
             try:
+                parsed_data = self._parse_selection(
+                    self.data_selection, data, "data"
+                )
                 parsed_labels = self._parse_selection(
                     self.labels_selection, prepared_labels, "labels"
                 )
@@ -804,12 +837,15 @@ class TimeseriesSimplePlotter(SimplePlotter):
                 parsed_meta = self._parse_selection(
                     self.meta_selection, meta, "meta"
                 )
+            except ValueError:
+                raise
             except Exception as e:
                 self.log_exception(f"Error occurred while parsing selections: {e}")
                 self.vals = {}
             else:
                 merged_vals: Dict[str, Any] = {}
                 for group_name, group_dict in (
+                    ("data_selection", parsed_data),
                     ("labels_selection", parsed_labels),
                     ("decoded_values", parsed_decoded),
                     ("latents_selection", parsed_latent),

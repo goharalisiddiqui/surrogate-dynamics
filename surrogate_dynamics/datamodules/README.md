@@ -13,7 +13,7 @@ PyTorch Lightning DataModules manage trajectory/time-series reading, contiguous 
 | `UNIVARIATE_TIMESERIES` | `UnivariateTimeseriesDataModule` | [`timeseries/univariate.py`](timeseries/univariate.py) | `TIMESERIES`, `DARTS_TIMESERIES` | Enforces 1-D feature channels `(N, T, 1)` or extracts a single channel via `feature_index`. |
 | `MULTIVARIATE_TIMESERIES` | `MultivariateTimeseriesDataModule` | [`timeseries/multivariate.py`](timeseries/multivariate.py) | `TIMESERIES`, `DARTS_TIMESERIES` | Supports multi-channel time-series `(N, T, D)` with optional subset selection via `feature_indices`. |
 | `ATOMISTIC_TRAJECTORY` | `AtomisticTrajectoryDataModule` | [`atomistic_trajectory.py`](atomistic_trajectory.py) | `ATOMISTIC_DARTS` | Single-species atomistic MD trajectory DataModule; automatically injects a `CHUNK` processor of length `sequence_length` into the coordinate datareader. |
-| `HETEROGENEOUS_ATOMISTIC_TRAJECTORY` *(aliases: `HETROGENOUS_ATOMISTIC_TRAJECTORY`, `HETRO_ATOMISTIC_TRAJECTORY`)* | `HeterogeneousAtomisticTrajectoryDataModule` | [`heterogeneous_atomistic_trajectory.py`](heterogeneous_atomistic_trajectory.py) | `ATOMISTIC_DARTS`, `BONDGRAPH` | Multi-species atomistic trajectory DataModule; injects `CHUNK` into every species reader and mixes chunks across species while strictly preserving intra-chunk physical frame contiguity. |
+| `HETEROGENEOUS_ATOMISTIC_TRAJECTORY` *(aliases: `HETROGENOUS_ATOMISTIC_TRAJECTORY`, `HETRO_ATOMISTIC_TRAJECTORY`)* | `HeterogeneousAtomisticTrajectoryDataModule` | [`heterogeneous_atomistic_trajectory.py`](heterogeneous_atomistic_trajectory.py) | `ATOMISTIC_DARTS` | Multi-species atomistic trajectory DataModule; injects `CHUNK` into every species reader and mixes chunks across species while strictly preserving intra-chunk physical frame contiguity. |
 
 ---
 
@@ -70,7 +70,7 @@ datamodule_args:
 
 | Option | Type | Description |
 | :--- | :--- | :--- |
-| `train_size` | `int` | Number of training sequences (inherited from `BaseDataModule`; can be `0` for test/predict-only DataModules). |
+| `train_size` | `int` | Number of training sequences (inherited from `BaseDataModule`; may be `0` only when `predict_size > 0`, since `BaseDataModule` requires `train_size + predict_size > 0`). |
 | `datareader_type` | `str` | Registered datareader identifier (e.g., `"GIFT-EVAL"`). |
 
 ### Optional Arguments (`TimeseriesDataModule` & Subclasses)
@@ -123,7 +123,7 @@ datamodule_args:
 
 | Option | Type | Description |
 | :--- | :--- | :--- |
-| `train_size` | `int` | Number of training sequence chunks (set `0` for predict-only DataModules). |
+| `train_size` | `int` | Number of training sequence chunks (may be `0` only when `predict_size > 0`). |
 | `datareader_type` | `str` | Registered coordinate datareader identifier (e.g., `"COMPRESSED_TRAJECTORY"`, `"MD17"`). |
 | `dataset_type` | `str` | Dataset identifier (typically `"ATOMISTIC_DARTS"`). |
 
@@ -182,9 +182,9 @@ datamodule_args:
 
 | Option | Type | Description |
 | :--- | :--- | :--- |
-| `train_size` | `int` | Total number of training sequence chunks across all species (set `0` for predict-only DataModules). |
+| `train_size` | `int` | Total number of training sequence chunks across all species (may be `0` only when `predict_size > 0`). |
 | `datareaders` | `list[dict]` | List of per-species datareader specs (`name`, `species_id`, optional `datareader_type`, `datareader_args`, optional `labeler_args`, etc.). |
-| `dataset_type` | `str` | Dataset identifier (`"ATOMISTIC_DARTS"` or `"BONDGRAPH"`). |
+| `dataset_type` | `str` | Dataset identifier (`"ATOMISTIC_DARTS"`). |
 
 ---
 

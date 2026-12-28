@@ -1,4 +1,5 @@
 import os
+import shutil
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -54,8 +55,8 @@ class HuggingfaceReaderBase(BaseDataReader, ABC):
         super().__init__(args=args, **kwargs)
 
         self._validate_arguments()
-        self._validate_sub_dataset()
         self._setup_data_dir()
+        self._validate_sub_dataset()
         self._download_and_load()
 
     def _validate_arguments(self) -> None:
@@ -197,25 +198,41 @@ class HuggingfaceReaderBase(BaseDataReader, ABC):
                 )
         else:
             stream = self._stream_dataset()
-            if not isinstance(stream, IterableDataset):
-                stream = IterableDataset.from_generator(lambda: (row for row in stream))
-
             max_to_take = min(int(self.n_datapoints), self.MAX_DATAPOINTS)
-            chunked_stream = stream.map(
-                self._chunk_batch,
-                batched=True,
-                batch_size=1,
-                remove_columns=stream.column_names,
-            ).take(max_to_take)
-            records = list(chunked_stream)
+            col_names = getattr(stream, "column_names", None)
+
+            if isinstance(stream, IterableDataset) and col_names is not None:
+                chunked_stream = stream.map(
+                    self._chunk_batch,
+                    batched=True,
+                    batch_size=1,
+                    remove_columns=col_names,
+                ).take(max_to_take)
+                records = list(chunked_stream)
+            else:
+                records = []
+                for row in stream:
+                    batch_in = {k: [v] for k, v in row.items()}
+                    chunked = self._chunk_batch(batch_in)
+                    n_out = len(chunked.get("target", []))
+                    for j in range(n_out):
+                        records.append({k: v[j] for k, v in chunked.items()})
+                        if len(records) >= max_to_take:
+                            break
+                    if len(records) >= max_to_take:
+                        break
+
             if len(records) == 0:
                 self.raise_error(
                     f"No time-series chunks of sequence_length={self.sequence_length} "
                     f"could be extracted from sub-dataset '{self.sub_dataset}'."
                 )
 
+            records = self._normalize_record_schemas(records)
             hf_ds = Dataset.from_list(records).with_format("numpy")
             try:
+                if self.force_download and os.path.exists(cache_dir):
+                    shutil.rmtree(cache_dir)
                 hf_ds.save_to_disk(cache_dir)
                 self.log_msg(f"Saved chunked Hugging Face dataset to {cache_dir}")
             except Exception as e:
@@ -239,6 +256,51 @@ class HuggingfaceReaderBase(BaseDataReader, ABC):
             f"Loaded dataset '{self.sub_dataset}' with shape {self.data.shape} "
             f"(datapoints={self.n_frames}, steps={self.n_steps}, features={self.n_features})."
         )
+
+    def _normalize_record_schemas(
+        self, records: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """
+        Ensure all collected chunk records share a consistent column schema
+        before constructing an Arrow :class:`datasets.Dataset`.
+
+        Drops optional fields such as ``past_feat_dynamic_real`` if they are
+        missing in any record or have inconsistent shapes across records.
+
+        Parameters
+        ----------
+        records : list of dict
+            List of chunk record dictionaries extracted from the stream.
+
+        Returns
+        -------
+        list of dict
+            Schema-normalized record dictionaries.
+        """
+        if not records:
+            return records
+        all_keys = set().union(*(r.keys() for r in records))
+        drop_keys = set()
+        for key in all_keys:
+            if key == "target":
+                continue
+            if not all(key in r and r[key] is not None for r in records):
+                drop_keys.add(key)
+                continue
+            if key == "past_feat_dynamic_real":
+                shapes = {np.asarray(r[key]).shape for r in records}
+                if len(shapes) > 1:
+                    drop_keys.add(key)
+        if drop_keys:
+            self.log_warn(
+                f"Dropping optional column(s) {sorted(drop_keys)} with inconsistent "
+                f"presence or shape across streamed records in '{self.sub_dataset}'."
+            )
+            return [
+                {k: v for k, v in r.items() if k not in drop_keys}
+                for r in records
+            ]
+        return records
 
     def get_total_frames(self) -> int:
         """

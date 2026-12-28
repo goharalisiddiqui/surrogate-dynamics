@@ -68,7 +68,11 @@ class GiftEvalReader(HuggingfaceReaderBase):
         self.sub_dataset = self.sub_dataset.strip().strip("/")
         repo_id = self._get_repo_id()
 
-        if self.data_dir is not None and os.path.exists(self._get_cache_dirpath()):
+        if (
+            self.data_dir is not None
+            and not self.force_download
+            and os.path.exists(self._get_cache_dirpath())
+        ):
             return
 
         try:
@@ -164,6 +168,7 @@ class GiftEvalReader(HuggingfaceReaderBase):
         out_starts: List[str] = []
 
         include_covs = covs is not None and all(c is not None for c in covs)
+        cov_width: Optional[int] = None
 
         for idx, raw_target in enumerate(targets):
             if raw_target is None:
@@ -180,7 +185,10 @@ class GiftEvalReader(HuggingfaceReaderBase):
 
             if include_covs:
                 cov_series = self._to_steps_by_features(covs[idx])
-                if cov_series.shape[0] >= trimmed_len:
+                if cov_series.shape[0] >= trimmed_len and (
+                    cov_width is None or cov_series.shape[1] == cov_width
+                ):
+                    cov_width = cov_series.shape[1]
                     cov_chunks = cov_series[:trimmed_len].reshape(
                         n_chunks, seq_len, cov_series.shape[1]
                     )

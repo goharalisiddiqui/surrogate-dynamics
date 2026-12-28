@@ -5,6 +5,7 @@ from typing import Any, Dict, Generator, List, Optional, Tuple, Union
 import numpy
 import numpy as np
 import torch
+from darts.utils.likelihood_models import QuantileRegression
 from einops import rearrange, reduce, repeat
 from jaxtyping import Bool, Float, Int
 
@@ -254,7 +255,9 @@ class Moirai2(AutoregressivePropagatorBase):
         pretrained_ckpt = self.pretrain_weights
         if pretrained_ckpt is not None:
             try:
-                self.propagator = Moirai2Module.from_pretrained(pretrained_ckpt)
+                self.propagator = Moirai2Module.from_pretrained(pretrained_ckpt).to(
+                    dtype=torch.get_default_dtype()
+                )
             except Exception as e:
                 self.raise_error(
                     f"Error occurred while loading pre-trained weights from '{pretrained_ckpt}': {e}"
@@ -275,6 +278,7 @@ class Moirai2(AutoregressivePropagatorBase):
             self.propagator = Moirai2Module(**prop_kwargs)
 
         self._apply_lora_or_freeze()
+        self.propagator.to(dtype=torch.get_default_dtype())
 
     # ------------------------------------------------------------------
     # Normalization
@@ -1271,16 +1275,44 @@ class Moirai2(AutoregressivePropagatorBase):
         likelihood: Union[str, Dict[str, Any], Any],
         likelihood_args: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """Override or set likelihood, defaulting quantiles for quantile likelihoods."""
+        """
+        Override or set likelihood, validating quantile compatibility with
+        ``self.propagator.quantile_levels``.
+
+        Raises
+        ------
+        ValueError
+            If a non-quantile likelihood is supplied or the quantile count does
+            not match ``self.propagator.quantile_levels``.
+        """
+        if likelihood is None:
+            self.likelihood = None
+            self.likelihood_args = None
+            return
         l_args = dict(likelihood_args or {})
         if (
             self._is_quantile_likelihood_spec(likelihood)
             and hasattr(self, "propagator")
             and getattr(self.propagator, "quantile_levels", None) is not None
             and "quantiles" not in l_args
+            and not (isinstance(likelihood, dict) and "quantiles" in likelihood)
         ):
             l_args.setdefault("quantiles", list(self.propagator.quantile_levels))
         super().set_likelihood(likelihood, l_args)
+        if not isinstance(self.likelihood, QuantileRegression):
+            self.raise_error(
+                f"Moirai2 only supports QuantileRegression-based likelihoods (or None), "
+                f"got {type(self.likelihood).__name__}."
+            )
+        if (
+            hasattr(self, "propagator")
+            and getattr(self.propagator, "quantile_levels", None) is not None
+            and len(self.likelihood.quantiles) != len(self.propagator.quantile_levels)
+        ):
+            self.raise_error(
+                f"Likelihood quantile count ({len(self.likelihood.quantiles)}) does not "
+                f"match Moirai2 propagator quantile_levels ({len(self.propagator.quantile_levels)})."
+            )
 
     def _forward_autoregressive(
         self,
@@ -1310,6 +1342,7 @@ class Moirai2(AutoregressivePropagatorBase):
             - ``quantile_preds``: Stacked quantile predictions of shape
               ``(batch_size, num_quantiles, prediction_length, target_dim)``.
         """
+        self._check_autoregressive_alignment()
         past_target = parsed["past_target"]
         batch_size = past_target.shape[0]
         cur_context = (
@@ -1543,7 +1576,7 @@ class Moirai2(AutoregressivePropagatorBase):
         impute = CausalMeanImputation()
 
         def process_sample(sample):
-            arr = np.asarray(sample)
+            arr = np.array(sample, copy=True)
             if arr.ndim == 1:
                 arr = arr[:, np.newaxis]
             if np.issubdtype(arr.dtype, np.number) and np.isnan(arr).any():
@@ -1560,6 +1593,11 @@ class Moirai2(AutoregressivePropagatorBase):
             (len(data_entry["past_target"]), self.context_length), dtype=bool
         )
 
+        observed_mask_keys = {
+            "past_observed_target",
+            "observed_feat_dynamic_real",
+            "past_observed_feat_dynamic_real",
+        }
         for key in data_entry:
             if data_entry[key] is not None and isinstance(data_entry[key], list):
                 target_len = (
@@ -1572,22 +1610,33 @@ class Moirai2(AutoregressivePropagatorBase):
                         data_entry[key][idx] = data_entry[key][idx][-target_len:, :]
                     elif data_entry[key][idx].shape[0] < target_len:
                         pad_length = target_len - data_entry[key][idx].shape[0]
-                        pad_block = np.full(
-                            (pad_length, data_entry[key][idx].shape[1]),
-                            data_entry[key][idx][0],
-                            dtype=data_entry[key][idx].dtype,
-                        )
+                        if key in observed_mask_keys:
+                            pad_block = np.zeros(
+                                (pad_length, data_entry[key][idx].shape[1]),
+                                dtype=bool,
+                            )
+                        else:
+                            pad_block = np.zeros(
+                                (pad_length, data_entry[key][idx].shape[1]),
+                                dtype=data_entry[key][idx].dtype,
+                            )
                         data_entry[key][idx] = np.concatenate(
                             [pad_block, data_entry[key][idx]], axis=0
                         )
                         if key == "past_target":
                             data_entry["past_is_pad"][idx, :pad_length] = True
 
-        device = next(self.propagator.parameters()).device
+        first_param = next(self.propagator.parameters(), None)
+        device = first_param.device if first_param is not None else torch.device("cpu")
+        param_dtype = (
+            first_param.dtype
+            if (first_param is not None and first_param.is_floating_point())
+            else torch.get_default_dtype()
+        )
         for k in ["past_target", "feat_dynamic_real", "past_feat_dynamic_real"]:
             if data_entry[k] is not None:
                 data_entry[k] = torch.tensor(
-                    np.array(data_entry[k]), device=device, dtype=torch.float32
+                    np.array(data_entry[k]), device=device, dtype=param_dtype
                 )
 
         for k in [
@@ -1605,5 +1654,8 @@ class Moirai2(AutoregressivePropagatorBase):
             quantile_preds = self._forward_quantiles(**data_entry)
             if self.target_dim == 1:
                 quantile_preds = quantile_preds.squeeze(-1)
-            predictions = quantile_preds.detach().cpu().numpy()
+            out_cpu = quantile_preds.detach().cpu()
+            if out_cpu.dtype == torch.bfloat16:
+                out_cpu = out_cpu.float()
+            predictions = out_cpu.numpy()
         return predictions

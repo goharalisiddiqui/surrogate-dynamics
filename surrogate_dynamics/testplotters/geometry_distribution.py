@@ -74,6 +74,44 @@ def circular_wasserstein_1d(u: np.ndarray, v: np.ndarray) -> float:
     return float(np.sum(widths * np.abs(diff - c_opt)))
 
 
+def circular_kuiper_1d(u: np.ndarray, v: np.ndarray) -> float:
+    """Compute the branch-cut-invariant two-sample Kuiper statistic on $S^1 = [-\\pi, \\pi)$.
+
+    Defined as $V = \\max_\\theta(F_u(\\theta) - F_v(\\theta)) - \\min_\\theta(F_u(\\theta) - F_v(\\theta)) \\in [0, 1]$,
+    which is strictly invariant to any circular shift / choice of branch cut.
+
+    Parameters
+    ----------
+    u : numpy.ndarray
+        First sample of angles in radians.
+    v : numpy.ndarray
+        Second sample of angles in radians.
+
+    Returns
+    -------
+    float
+        Circular Kuiper statistic in ``[0, 1]``, or ``nan`` if either array has
+        no finite entries.
+    """
+    u_arr = np.asarray(u, dtype=np.float64).ravel()
+    v_arr = np.asarray(v, dtype=np.float64).ravel()
+    u_arr = u_arr[np.isfinite(u_arr)]
+    v_arr = v_arr[np.isfinite(v_arr)]
+    if u_arr.size == 0 or v_arr.size == 0:
+        return float("nan")
+
+    two_pi = 2.0 * np.pi
+    u_sorted = np.sort(np.mod(u_arr + np.pi, two_pi) - np.pi)
+    v_sorted = np.sort(np.mod(v_arr + np.pi, two_pi) - np.pi)
+    pts = np.sort(np.concatenate([u_sorted, v_sorted]))
+    cdf_u = np.searchsorted(u_sorted, pts, side="right") / float(u_sorted.size)
+    cdf_v = np.searchsorted(v_sorted, pts, side="right") / float(v_sorted.size)
+    diff = cdf_u - cdf_v
+    d_plus = max(0.0, float(np.max(diff)))
+    d_minus = max(0.0, float(np.max(-diff)))
+    return float(min(1.0, d_plus + d_minus))
+
+
 def histogram_jsd(
     u: np.ndarray,
     v: np.ndarray,
@@ -262,7 +300,9 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
             out["dihedrals"] = dih
         return out
 
-    def _extract_raw_topology_reference(self, ref_ds: Any) -> Optional[Dict[str, np.ndarray]]:
+    def _extract_raw_topology_reference(
+        self, ref_ds: Any, target_species_id: Optional[int] = None
+    ) -> Optional[Dict[str, np.ndarray]]:
         """Extract raw MD ``bonds``, ``angles``, and ``dihedrals`` from ``dict_label_slices``."""
         slices = getattr(ref_ds, "dict_label_slices", None)
         total_w = int(getattr(ref_ds, "dict_label_total_width", 0) or 0)
@@ -275,6 +315,44 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
             return None
 
         lbl_2d = lbl_arr.reshape(-1, total_w)
+
+        if target_species_id is not None:
+            frame_sids: Optional[np.ndarray] = None
+            if "species_id" in slices:
+                ss, se = slices["species_id"]
+                if se > ss:
+                    frame_sids = lbl_2d[:, ss]
+            else:
+                samples = getattr(ref_ds, "samples", None)
+                if (
+                    isinstance(samples, list)
+                    and len(samples) > 0
+                    and isinstance(samples[0], dict)
+                    and "species_id" in samples[0]
+                ):
+                    sids_seq = np.array(
+                        [
+                            int(s["species_id"].item())
+                            if hasattr(s["species_id"], "item")
+                            else int(s["species_id"])
+                            for s in samples
+                        ],
+                        dtype=np.int64,
+                    )
+                    frame_sids = self._align_species_length(sids_seq, lbl_2d.shape[0])
+
+            if frame_sids is not None and len(frame_sids) == lbl_2d.shape[0]:
+                sid_mask = np.isfinite(frame_sids) & (
+                    np.rint(frame_sids).astype(np.int64) == int(target_species_id)
+                )
+                if not np.any(sid_mask):
+                    self.log_warn(
+                        f"GeometryDistributionPlotter: no raw_topology reference frames "
+                        f"matched target species_id={target_species_id}."
+                    )
+                    return None
+                lbl_2d = lbl_2d[sid_mask]
+
         out: Dict[str, np.ndarray] = {}
         if "bonds" in slices:
             s, e = slices["bonds"]
@@ -293,7 +371,10 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
         return out if out else None
 
     def _extract_decoded_latent_reference(
-        self, ref_ds: Any, fallback_species_ids: Optional[np.ndarray]
+        self,
+        ref_ds: Any,
+        fallback_species_ids: Optional[np.ndarray],
+        target_species_id: Optional[int] = None,
     ) -> Optional[Dict[str, np.ndarray]]:
         """Decode real reference latent frames from ``ref_ds`` via ``self.embedding_model``."""
         if self.embedding_model is None:
@@ -324,6 +405,18 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
                     dtype=np.int64,
                 )
                 ref_sids = self._align_species_length(sids_seq, flat.shape[0])
+
+        if target_species_id is not None and ref_sids is not None:
+            sid_mask = ref_sids == int(target_species_id)
+            if not np.any(sid_mask):
+                self.log_warn(
+                    f"GeometryDistributionPlotter: no decoded_latent reference frames "
+                    f"matched target species_id={target_species_id}."
+                )
+                return None
+            flat = flat[sid_mask]
+            ref_sids = ref_sids[sid_mask]
+
         if ref_sids is None and fallback_species_ids is not None and len(fallback_species_ids) > 0:
             ref_sids = np.full(flat.shape[0], int(fallback_species_ids[0]), dtype=np.int64)
 
@@ -339,7 +432,9 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
         return geom if geom else None
 
     def _get_references(
-        self, fallback_species_ids: Optional[np.ndarray]
+        self,
+        fallback_species_ids: Optional[np.ndarray],
+        target_species_id: Optional[int] = None,
     ) -> Dict[str, Dict[str, np.ndarray]]:
         """Build dictionary mapping reference mode name to extracted coordinate arrays."""
         ref_ds, split_name = self._resolve_reference_dataset()
@@ -354,7 +449,9 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
         refs: Dict[str, Dict[str, np.ndarray]] = {}
 
         if mode in ("raw_topology", "both"):
-            raw_ref = self._extract_raw_topology_reference(ref_ds)
+            raw_ref = self._extract_raw_topology_reference(
+                ref_ds, target_species_id=target_species_id
+            )
             if raw_ref is not None:
                 refs["raw_topology"] = raw_ref
             elif mode == "raw_topology":
@@ -364,14 +461,18 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
                     "Falling back to 'decoded_latent'."
                 )
                 dec_ref = self._extract_decoded_latent_reference(
-                    ref_ds, fallback_species_ids
+                    ref_ds,
+                    fallback_species_ids,
+                    target_species_id=target_species_id,
                 )
                 if dec_ref is not None:
                     refs["decoded_latent"] = dec_ref
 
         if mode in ("decoded_latent", "both"):
             dec_ref = self._extract_decoded_latent_reference(
-                ref_ds, fallback_species_ids
+                ref_ds,
+                fallback_species_ids,
+                target_species_id=target_species_id,
             )
             if dec_ref is not None:
                 refs["decoded_latent"] = dec_ref
@@ -416,7 +517,7 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
             jsd = histogram_jsd(
                 r_wrap, p_wrap, n_bins=n_bins, value_range=(-np.pi, np.pi)
             )
-            ks = float(ks_2samp(r_wrap, p_wrap).statistic)
+            ks = circular_kuiper_1d(r_wrap, p_wrap)
             ref_mean = float(np.arctan2(np.mean(np.sin(r_wrap)), np.mean(np.cos(r_wrap))))
             pred_mean = float(np.arctan2(np.mean(np.sin(p_wrap)), np.mean(np.cos(p_wrap))))
             # Circular std: sqrt(-2 ln R)
@@ -659,6 +760,92 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
 
         return aligned_arrays, per_element_metrics, aggregated
 
+    @staticmethod
+    def _draw_per_element_pair(
+        ax: plt.Axes,
+        idx: int,
+        ref_arr: np.ndarray,
+        pred_arr: np.ndarray,
+        elem_labels: List[str],
+        elem_metrics: List[Dict[str, Any]],
+        is_circ: bool,
+        unit: str,
+        xlabel: str,
+        n_bins: int,
+    ) -> None:
+        """Render one Reference vs. Rollout histogram pair on ``ax``."""
+        r = ref_arr[:, idx]
+        p = pred_arr[:, idx]
+        r = r[np.isfinite(r)]
+        p = p[np.isfinite(p)]
+        if r.size == 0 or p.size == 0:
+            ax.set_title(f"{elem_labels[idx]} (empty)", fontsize=8.5)
+            return
+        if is_circ:
+            r = np.mod(r + np.pi, 2.0 * np.pi) - np.pi
+            p = np.mod(p + np.pi, 2.0 * np.pi) - np.pi
+            val_range: Tuple[float, float] = (-np.pi, np.pi)
+        else:
+            both = np.concatenate([r, p])
+            lo, hi = float(np.percentile(both, 0.2)), float(np.percentile(both, 99.8))
+            if hi <= lo:
+                lo, hi = float(np.min(both)) - 0.05, float(np.max(both)) + 0.05
+            pad = 0.05 * (hi - lo)
+            val_range = (lo - pad, hi + pad)
+
+        ax.hist(
+            r,
+            bins=n_bins,
+            range=val_range,
+            density=True,
+            color="steelblue",
+            alpha=0.35,
+            label="Ref MD",
+        )
+        ax.hist(
+            r,
+            bins=n_bins,
+            range=val_range,
+            density=True,
+            histtype="step",
+            color="steelblue",
+            linewidth=1.2,
+        )
+        ax.hist(
+            p,
+            bins=n_bins,
+            range=val_range,
+            density=True,
+            histtype="step",
+            color="crimson",
+            linewidth=1.5,
+            label="Pred",
+        )
+        if idx < len(elem_metrics):
+            m = elem_metrics[idx]
+            ax.text(
+                0.97,
+                0.95,
+                f"JS={m['js_sim']:.3f}\nW1={m['w1']:.4f}{unit}",
+                transform=ax.transAxes,
+                ha="right",
+                va="top",
+                fontsize=7.5,
+                bbox=dict(boxstyle="round,pad=0.25", facecolor="white", alpha=0.85),
+            )
+        if is_circ:
+            ax.set_xlim(-np.pi, np.pi)
+            ax.set_xticks([-np.pi, -np.pi / 2, 0.0, np.pi / 2, np.pi])
+            ax.set_xticklabels(
+                [r"$-\pi$", r"$-\pi/2$", "0", r"$\pi/2$", r"$\pi$"], fontsize=7.5
+            )
+        ax.set_title(elem_labels[idx], fontsize=9)
+        ax.set_xlabel(xlabel, fontsize=8)
+        ax.set_ylabel("Density", fontsize=8)
+        ax.grid(True, linestyle="--", alpha=0.3)
+        if idx == 0:
+            ax.legend(loc="upper left", fontsize=7.5)
+
     def _plot_per_element_overlays(
         self,
         aligned_arrays: Dict[str, Tuple[np.ndarray, np.ndarray, List[str]]],
@@ -680,77 +867,6 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
                 continue
             unit = " rad" if ("rad" in xlabel) else " Å"
 
-            def _draw_pair(ax: plt.Axes, idx: int) -> None:
-                r = ref_arr[:, idx]
-                p = pred_arr[:, idx]
-                r = r[np.isfinite(r)]
-                p = p[np.isfinite(p)]
-                if r.size == 0 or p.size == 0:
-                    ax.set_title(f"{elem_labels[idx]} (empty)", fontsize=8.5)
-                    return
-                if is_circ:
-                    r = np.mod(r + np.pi, 2.0 * np.pi) - np.pi
-                    p = np.mod(p + np.pi, 2.0 * np.pi) - np.pi
-                    val_range: Tuple[float, float] = (-np.pi, np.pi)
-                else:
-                    both = np.concatenate([r, p])
-                    lo, hi = float(np.percentile(both, 0.2)), float(np.percentile(both, 99.8))
-                    if hi <= lo:
-                        lo, hi = float(np.min(both)) - 0.05, float(np.max(both)) + 0.05
-                    pad = 0.05 * (hi - lo)
-                    val_range = (lo - pad, hi + pad)
-
-                ax.hist(
-                    r,
-                    bins=n_bins,
-                    range=val_range,
-                    density=True,
-                    color="steelblue",
-                    alpha=0.35,
-                    label="Ref MD",
-                )
-                ax.hist(
-                    r,
-                    bins=n_bins,
-                    range=val_range,
-                    density=True,
-                    histtype="step",
-                    color="steelblue",
-                    linewidth=1.2,
-                )
-                ax.hist(
-                    p,
-                    bins=n_bins,
-                    range=val_range,
-                    density=True,
-                    histtype="step",
-                    color="crimson",
-                    linewidth=1.5,
-                    label="Pred",
-                )
-                if idx < len(elem_metrics):
-                    m = elem_metrics[idx]
-                    ax.text(
-                        0.97,
-                        0.95,
-                        f"JS={m['js_sim']:.3f}\nW1={m['w1']:.4f}{unit}",
-                        transform=ax.transAxes,
-                        ha="right",
-                        va="top",
-                        fontsize=7.5,
-                        bbox=dict(boxstyle="round,pad=0.25", facecolor="white", alpha=0.85),
-                    )
-                if is_circ:
-                    ax.set_xlim(-np.pi, np.pi)
-                    ax.set_xticks([-np.pi, -np.pi / 2, 0.0, np.pi / 2, np.pi])
-                    ax.set_xticklabels([r"$-\pi$", r"$-\pi/2$", "0", r"$\pi/2$", r"$\pi$"], fontsize=7.5)
-                ax.set_title(elem_labels[idx], fontsize=9)
-                ax.set_xlabel(xlabel, fontsize=8)
-                ax.set_ylabel("Density", fontsize=8)
-                ax.grid(True, linestyle="--", alpha=0.3)
-                if idx == 0:
-                    ax.legend(loc="upper left", fontsize=7.5)
-
             if layout in ("grid", "both"):
                 ncols = min(ncols_req, n_elems)
                 nrows = int(math.ceil(n_elems / ncols))
@@ -762,7 +878,18 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
                 )
                 axes_flat = axes.ravel()
                 for idx in range(n_elems):
-                    _draw_pair(axes_flat[idx], idx)
+                    self._draw_per_element_pair(
+                        ax=axes_flat[idx],
+                        idx=idx,
+                        ref_arr=ref_arr,
+                        pred_arr=pred_arr,
+                        elem_labels=elem_labels,
+                        elem_metrics=elem_metrics,
+                        is_circ=is_circ,
+                        unit=unit,
+                        xlabel=xlabel,
+                        n_bins=n_bins,
+                    )
                 for idx in range(n_elems, len(axes_flat)):
                     axes_flat[idx].axis("off")
 
@@ -779,7 +906,18 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
                 os.makedirs(os.path.join(self.outpath, subpath), exist_ok=True)
                 for idx in range(n_elems):
                     fig, ax = plt.subplots(figsize=(6.0, 4.2))
-                    _draw_pair(ax, idx)
+                    self._draw_per_element_pair(
+                        ax=ax,
+                        idx=idx,
+                        ref_arr=ref_arr,
+                        pred_arr=pred_arr,
+                        elem_labels=elem_labels,
+                        elem_metrics=elem_metrics,
+                        is_circ=is_circ,
+                        unit=unit,
+                        xlabel=xlabel,
+                        n_bins=n_bins,
+                    )
                     ax.legend(loc="upper left", fontsize=8)
                     fig.tight_layout()
                     safe_lbl = (
@@ -823,6 +961,7 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
 
             scores = [float(e["js_sim"]) for e in elems]
             ks_scores = [float(e["ks_sim"]) for e in elems]
+            plot_scores = [s if np.isfinite(s) else 0.0 for s in scores]
             short_labels = [
                 e["label"].replace("Bond ", "B").replace("Angle ", "A").replace("Dihedral ", "D")
                 for e in elems
@@ -831,11 +970,13 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
             family_ks_lists.append((coord_key.capitalize(), [s for s in ks_scores if np.isfinite(s)]))
 
             bar_colors = [
-                "seagreen" if s >= 0.85 else ("darkorange" if s >= 0.65 else "crimson")
+                "lightgray"
+                if not np.isfinite(s)
+                else ("seagreen" if s >= 0.85 else ("darkorange" if s >= 0.65 else "crimson"))
                 for s in scores
             ]
             x_pos = np.arange(len(elems))
-            ax.bar(x_pos, scores, color=bar_colors, edgecolor="black", linewidth=0.5, alpha=0.85)
+            ax.bar(x_pos, plot_scores, color=bar_colors, edgecolor="black", linewidth=0.5, alpha=0.85)
             mean_s = aggregated.get(coord_key, {}).get("mean_js_sim", float("nan"))
             if np.isfinite(mean_s):
                 ax.axhline(
@@ -1249,10 +1390,17 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
             name_map = self._resolve_species_name_map(uniq)
             species_label = ", ".join(name_map[int(s)] for s in uniq)
 
+        primary_sid: Optional[int] = None
+        if raw_sids is not None and len(raw_sids) > 0:
+            uniq_sids = np.unique(raw_sids)
+            if len(uniq_sids) == 1:
+                primary_sid = int(uniq_sids[0])
+
+        expected_cache_key = (id(pred), self._species_ids_cache_key(raw_sids))
         cached_decoded = getattr(self, "_last_decoded_pred", None)
         if (
             cached_decoded is not None
-            and getattr(self, "_last_decoded_pred_id", None) == id(pred)
+            and getattr(self, "_last_decoded_pred_key", None) == expected_cache_key
         ):
             decoded_pred = cached_decoded
         else:
@@ -1265,19 +1413,15 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
             )
             return
 
-        refs = self._get_references(fallback_species_ids=raw_sids)
+        refs = self._get_references(
+            fallback_species_ids=raw_sids, target_species_id=primary_sid
+        )
         if not refs:
             return
 
         primary_ref_key = (
             "raw_topology" if "raw_topology" in refs else next(iter(refs.keys()))
         )
-
-        primary_sid: Optional[int] = None
-        if raw_sids is not None and len(raw_sids) > 0:
-            uniq_sids = np.unique(raw_sids)
-            if len(uniq_sids) == 1:
-                primary_sid = int(uniq_sids[0])
 
         aligned_pred_geom = pred_geom
         selected_auto_idx = 0

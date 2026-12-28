@@ -3,8 +3,6 @@ outfolder: run
 overwrite: False
 nexp: 1
 output_to_file: False
-save_checkpoint: False
-save_serial_model: False
 
 load_model: null
 
@@ -20,5 +18,6 @@ precision: null
 
 likelihood: null
 likelihood_args: null
+inference_settings: {}
 
 test_plotters: null

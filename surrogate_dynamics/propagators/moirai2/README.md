@@ -15,7 +15,7 @@ Under `model_args` in your training YAML configuration:
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `pretrain_weights` | `str` | `None` | HuggingFace repo ID (e.g. `"Salesforce/moirai-2.0-R-small"`) or path to a local checkpoint. **Required** when `lora: True`, `lora_args` is provided, or `freeze_backbone: True`. |
-| `prediction_type` | `str` | `"teacher_forced"` | Must be `"teacher_forced"` during fine-tuning. Using `"autoregressive"` during training raises a `ValueError` because training `DataLoader` batches are shuffled (`shuffle=True`) and `Moirai2` computes causal multi-quantile losses within each `(context_length + prediction_length)` window. |
+| `prediction_type` | `str` | `"autoregressive"` | Defaults to `"autoregressive"` for evaluation; **must** be set to `"teacher_forced"` during fine-tuning. Using `"autoregressive"` during training raises a `ValueError` because training `DataLoader` batches are shuffled (`shuffle=True`) and `Moirai2` computes causal multi-quantile losses within each `(context_length + prediction_length)` window. |
 | `lora` | `bool` | `False` | Enable LoRA fine-tuning on the pretrained `Moirai2Module` backbone. |
 | `lora_args` | `dict` | `None` | Dictionary configuring LoRA hyperparameters, `target_modules`, and `trainable_modules` (implicitly enables `lora: True` if non-empty). |
 | `freeze_backbone` | `bool` | `False` | When `True` (and `lora: False`), freezes the Transformer `encoder` and only trains `in_proj` and `out_proj`. |
@@ -29,7 +29,7 @@ Under `model_args` in your training YAML configuration:
 | `r` | `int` | `8` | Rank $r$ of the low-rank update matrices $A \in \mathbb{R}^{r \times d_{\text{in}}}$ and $B \in \mathbb{R}^{d_{\text{out}} \times r}$. Larger $r$ increases capacity ($r = 4, 8, 16$). |
 | `alpha` | `float` | `16.0` | Scaling factor $\alpha$; the low-rank update is scaled by $\alpha / r$. Typically set to $2 \times r$. |
 | `dropout` | `float` | `0.0` | Dropout probability applied to the input of the LoRA branch before multiplying by $A$. |
-| `target_modules` | `List[str]` | `["q_proj", "k_proj", "v_proj", "out_proj"]` | Names (or suffixes) of `nn.Linear` submodules to wrap with [`LoRALinear`](../../finetuning/lora.py). Their pretrained weight $W_0$ is frozen and only the low-rank adapter matrices $B A$ are trained. |
+| `target_modules` | `List[str]` | `DEFAULT_LORA_TARGET_MODULES` (`["q_proj", "k_proj", "v_proj", "out_proj", "query_proj", "key_proj", "value_proj", "qkv_proj", "out"]`) | Names (or suffixes) of `nn.Linear` submodules to wrap with [`LoRALinear`](../../finetuning/lora.py). In `Moirai2Module` this matches `q_proj`, `k_proj`, `v_proj`, and `out_proj`. Their pretrained weight $W_0$ is frozen and only the low-rank adapter matrices $B A$ are trained. |
 | `trainable_modules` | `List[str]` | `[]` | Names (or suffixes) of submodules whose **full original parameters** are unfrozen (`requires_grad = True`) and trained directly with full-rank gradients alongside the LoRA adapters. Any submodule already wrapped as `LoRALinear` is automatically skipped so its frozen base weight is never unfrozen. |
 
 ---

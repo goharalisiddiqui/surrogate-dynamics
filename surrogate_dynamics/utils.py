@@ -1,6 +1,6 @@
 import os
 from pathlib import Path
-from typing import Any, Optional, Tuple, Union
+from typing import Any, Optional, Tuple, Union, cast
 
 import numpy as np
 import torch
@@ -91,13 +91,48 @@ def load_model_from_dir(module: CEModule, load_path: str) -> nn.Module:
         map_location=torch.device("cpu"),
     )["hyper_parameters"]["args"]
     nn_cls = get_module("models", nn_type)
+    run_args = dict(module.get_run_args())
+    run_args.pop("map_location", None)
     model = nn_cls.load_from_checkpoint(
         nn_ckpt,
         args=nn_args_saved,
         map_location=torch.device("cpu"),
-        **module.get_run_args(),
+        **run_args,
     )
-    return model
+    return cast(nn.Module, model)
+
+
+def _is_graph_feature_dataset(feature_dataset: Any) -> bool:
+    """
+    Determine whether ``feature_dataset`` refers to a graph-producing dataset
+    (``BONDGRAPH`` or ``BONDGRAPH_LATENT``), accepting strings of any case or
+    dataset classes.
+
+    Parameters
+    ----------
+    feature_dataset : str, type, or Any
+        Feature dataset identifier string or class.
+
+    Returns
+    -------
+    bool
+        ``True`` if ``feature_dataset`` represents ``BONDGRAPH`` or
+        ``BONDGRAPH_LATENT``.
+    """
+    graph_ids = {"BONDGRAPH", "BONDGRAPH_LATENT"}
+    if isinstance(feature_dataset, str):
+        return feature_dataset.strip().upper() in graph_ids
+    if isinstance(feature_dataset, type):
+        ident = getattr(feature_dataset, "_IDENTIFIER", None)
+        if isinstance(ident, str) and ident.strip().upper() in graph_ids:
+            return True
+        return feature_dataset.__name__.upper() in {
+            "BONDGRAPH",
+            "BONDGRAPHDATASET",
+            "BONDGRAPH_LATENT",
+            "BONDGRAPHLATENTDATASET",
+        }
+    return False
 
 
 def load_embedding_layer(
@@ -139,7 +174,7 @@ def load_embedding_layer(
     """
     use_get_latent = False
     if embedding_layer is None:
-        if feature_dataset in ("BONDGRAPH", "BONDGRAPH_LATENT"):
+        if _is_graph_feature_dataset(feature_dataset):
             module.raise_error(
                 "Embedding layer must be provided for BONDGRAPH or BONDGRAPH_LATENT "
                 "feature datasets, as they produce graph objects instead of tensors."
@@ -233,7 +268,9 @@ def periodic_distance(
     numpy.ndarray
         Signed minimum-image displacement in ``[-period / 2, period / 2)``.
     """
-    return (np.asarray(x1) - np.asarray(x2) + period / 2.0) % period - period / 2.0
+    return np.asarray(
+        (np.asarray(x1) - np.asarray(x2) + period / 2.0) % period - period / 2.0
+    )
 
 
 def periodic_norm_distance(
@@ -357,4 +394,4 @@ def calculate_transfer_matrix(
     C0 = X_t.T @ X_t
     Ctau = X_t.T @ X_t1
     K, _, _, _ = np.linalg.lstsq(C0, Ctau, rcond=None)
-    return K
+    return np.asarray(K, dtype=np.float64)

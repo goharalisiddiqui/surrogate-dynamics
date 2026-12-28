@@ -408,21 +408,112 @@ class MSMPlotter(TimeseriesSimplePlotter):
             return [{"name": f"{keys[0]}_{keys[1]}", "x": keys[0], "y": keys[1]}]
         return []
 
+    @staticmethod
+    def _compute_mfpt_from_counts(
+        transition_counts: np.ndarray, lag: int
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Compute row-normalized transition probability matrix and exact MFPT
+        matrix (in real trajectory frame units, scaled by ``lag``) from
+        ``transition_counts``.
+
+        Uses exact graph reachability so states in reducible chains, absorbing
+        traps, or unvisited states that cannot hit target state ``j`` almost
+        surely receive ``np.inf`` instead of spurious finite or negative values.
+
+        Parameters
+        ----------
+        transition_counts : numpy.ndarray
+            2-D count matrix of shape ``(K, K)``.
+        lag : int
+            Positive lag time in trajectory frames.
+
+        Returns
+        -------
+        tuple of (numpy.ndarray, numpy.ndarray)
+            ``(transition_matrix, mfpt_matrix)``.
+        """
+        lag_time = int(lag)
+        if lag_time <= 0:
+            raise ValueError(f"'lag' must be a positive integer, got {lag}.")
+
+        counts = np.asarray(transition_counts, dtype=np.float64)
+        n_states = counts.shape[0]
+        raw_row_sums = counts.sum(axis=1)
+        safe_sums = np.where(raw_row_sums > 0.0, raw_row_sums, 1.0)
+        transition_matrix = counts / safe_sums[:, np.newaxis]
+
+        mfpt_matrix = np.full((n_states, n_states), np.inf, dtype=np.float64)
+        np.fill_diagonal(mfpt_matrix, 0.0)
+
+        # Build reverse adjacency list for positive-probability transitions
+        rev_adj: List[List[int]] = [[] for _ in range(n_states)]
+        for u in range(n_states):
+            if raw_row_sums[u] <= 0.0:
+                continue
+            for v in range(n_states):
+                if transition_matrix[u, v] > 0.0:
+                    rev_adj[v].append(u)
+
+        for j in range(n_states):
+            # States that can reach j via a positive-probability path
+            can_reach_j = {j}
+            stack = [j]
+            while stack:
+                curr = stack.pop()
+                for prev in rev_adj[curr]:
+                    if prev not in can_reach_j:
+                        can_reach_j.add(prev)
+                        stack.append(prev)
+
+            # States that cannot reach j (disconnected components, traps, dead-ends)
+            bad = {u for u in range(n_states) if u not in can_reach_j}
+            # Any state u != j that can reach a bad state without first hitting j
+            # has positive probability of never hitting j -> MFPT = inf.
+            can_reach_bad = set(bad)
+            stack = list(bad)
+            while stack:
+                curr = stack.pop()
+                for prev in rev_adj[curr]:
+                    if prev != j and prev not in can_reach_bad:
+                        can_reach_bad.add(prev)
+                        stack.append(prev)
+
+            good = [u for u in range(n_states) if u != j and u not in can_reach_bad]
+            if not good:
+                continue
+
+            sub_p = transition_matrix[np.ix_(good, good)]
+            a_mat = np.eye(len(good), dtype=np.float64) - sub_p
+            rhs = np.full(len(good), float(lag_time), dtype=np.float64)
+            try:
+                tau = np.linalg.solve(a_mat, rhs)
+            except np.linalg.LinAlgError:
+                continue
+            for idx_g, state_u in enumerate(good):
+                val = float(tau[idx_g])
+                if np.isfinite(val) and val >= 0.0:
+                    mfpt_matrix[state_u, j] = val
+
+        np.fill_diagonal(mfpt_matrix, 0.0)
+        return transition_matrix, mfpt_matrix
+
     def _compute_msm_matrices(
         self, traj_2d: np.ndarray, msm_centers: np.ndarray, lag: int
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """
-        Compute transition counts, transition probability matrix, and MFPT matrix.
+        Compute transition counts, transition probability matrix, and MFPT matrix
+        (in real frame units, scaled by ``lag``).
 
-        Uses periodic minimum-image Voronoi assignment when ``self.periodic`` is
-        ``True`` so trajectories crossing ``-pi / +pi`` are assigned to the true
-        nearest state on the torus; delegates to :func:`compute_mfpt_matrix`
-        otherwise.
+        Supports both single 2-D trajectories ``(T, 2)`` and batches of
+        independent 3-D trajectory chunks ``(N, T, 2)`` without bridging across
+        chunk boundaries or compacting away NaN frames. Uses periodic
+        minimum-image Voronoi assignment when ``self.periodic`` is ``True``.
 
         Parameters
         ----------
         traj_2d : numpy.ndarray
-            2-D trajectory array of shape ``(T, 2)``.
+            2-D trajectory ``(T, 2)`` or 3-D trajectory batch ``(N, T, 2)``.
         msm_centers : numpy.ndarray
             State center coordinates of shape ``(K, 2)``.
         lag : int
@@ -433,44 +524,122 @@ class MSMPlotter(TimeseriesSimplePlotter):
         tuple of (numpy.ndarray, numpy.ndarray, numpy.ndarray)
             ``(transition_counts, transition_matrix, mfpt_matrix)``.
         """
-        if not self.periodic:
-            return compute_mfpt_matrix(traj_2d, msm_centers, lag=int(lag))
-
-        n_states = len(msm_centers)
         lag_time = int(lag)
-        # Minimum-image periodic distances from each frame to each center: (T, K, 2)
-        disp = periodic_distance(
-            traj_2d[:, np.newaxis, :], msm_centers[np.newaxis, :, :], period=2.0 * np.pi
-        )
-        sq_dists = np.sum(disp**2, axis=-1)
-        state_assignments = np.argmin(sq_dists, axis=1)
+        if lag_time <= 0:
+            self.raise_error(f"'lag' must be a positive integer, got {lag}.")
 
+        arr = np.asarray(traj_2d, dtype=np.float64)
+        centers = np.asarray(msm_centers, dtype=np.float64)
+
+        if not self.periodic and arr.ndim == 2 and np.all(np.isfinite(arr)):
+            return compute_mfpt_matrix(arr, centers, lag=lag_time)
+
+        if arr.ndim == 2:
+            segments = [arr]
+        elif arr.ndim == 3:
+            segments = [arr[i] for i in range(arr.shape[0])]
+        else:
+            self.raise_error(
+                f"Expected 2-D (T, 2) or 3-D (N, T, 2) trajectory for MSM, "
+                f"got shape {arr.shape}."
+            )
+
+        n_states = len(centers)
         transition_counts = np.zeros((n_states, n_states), dtype=np.float64)
-        if len(state_assignments) > lag_time:
+
+        for seg in segments:
+            if seg.shape[0] <= lag_time:
+                continue
+            finite_mask = np.all(np.isfinite(seg), axis=1)
+            if not np.any(finite_mask):
+                continue
+            state_assignments = np.full(seg.shape[0], -1, dtype=np.int64)
+            valid_pts = seg[finite_mask]
+            if self.periodic:
+                disp = periodic_distance(
+                    valid_pts[:, np.newaxis, :],
+                    centers[np.newaxis, :, :],
+                    period=2.0 * np.pi,
+                )
+                sq_dists = np.sum(disp**2, axis=-1)
+            else:
+                diff = valid_pts[:, np.newaxis, :] - centers[np.newaxis, :, :]
+                sq_dists = np.sum(diff**2, axis=-1)
+            state_assignments[finite_mask] = np.argmin(sq_dists, axis=1)
+
             src = state_assignments[:-lag_time]
             dst = state_assignments[lag_time:]
-            np.add.at(transition_counts, (src, dst), 1.0)
+            valid_pairs = (src >= 0) & (dst >= 0)
+            if np.any(valid_pairs):
+                np.add.at(
+                    transition_counts,
+                    (src[valid_pairs], dst[valid_pairs]),
+                    1.0,
+                )
 
-        row_sums = transition_counts.sum(axis=1)
-        safe_sums = np.where(row_sums > 0.0, row_sums, 1.0)
-        transition_matrix = transition_counts / safe_sums[:, np.newaxis]
-
-        mfpt_matrix = np.zeros((n_states, n_states), dtype=np.float64)
-        for j in range(n_states):
-            A = np.eye(n_states, dtype=np.float64) - transition_matrix
-            A[j, :] = 0.0
-            A[j, j] = 1.0
-            b = np.ones(n_states, dtype=np.float64)
-            b[j] = 0.0
-            try:
-                tau = np.linalg.solve(A, b)
-            except np.linalg.LinAlgError:
-                tau = np.linalg.pinv(A) @ b
-            mfpt_matrix[:, j] = tau
-
-        np.fill_diagonal(mfpt_matrix, 0.0)
-        mfpt_matrix = np.where(np.isfinite(mfpt_matrix), mfpt_matrix, np.inf)
+        transition_matrix, mfpt_matrix = self._compute_mfpt_from_counts(
+            transition_counts, lag=lag_time
+        )
         return transition_counts, transition_matrix, mfpt_matrix
+
+    def _plot_matrix(
+        self,
+        matrix: np.ndarray,
+        label: str,
+        tag: str = "Source_Target",
+        vmin: Optional[float] = 0.0,
+        vmax: Optional[float] = None,
+    ) -> Tuple[plt.Figure, plt.Axes]:
+        """
+        Render a 2-D matrix heatmap without artificially clipping counts or MFPT
+        values to ``vmax=1``, masking non-finite (e.g. ``np.inf``) entries cleanly.
+
+        Parameters
+        ----------
+        matrix : numpy.ndarray
+            2-D numeric matrix to visualize.
+        label : str
+            Colorbar label.
+        tag : str, default ``"Source_Target"``
+            Axis label specification formatted as ``"YLabel_XLabel"``.
+        vmin : float or None, default 0.0
+            Minimum color scale bound (``None`` for automatic scaling).
+        vmax : float or None, default None
+            Maximum color scale bound (``None`` scales to maximum finite entry).
+
+        Returns
+        -------
+        tuple of (matplotlib.figure.Figure, matplotlib.axes.Axes)
+            Generated figure and axes.
+        """
+        mat = np.asarray(matrix, dtype=np.float64)
+        masked = np.ma.masked_invalid(mat)
+        cmap = plt.get_cmap("viridis").with_extremes(bad="lightgray")
+
+        eff_vmax = vmax
+        if eff_vmax is None:
+            finite_vals = mat[np.isfinite(mat)]
+            if finite_vals.size > 0:
+                eff_vmax = float(np.max(finite_vals))
+                if vmin is not None and eff_vmax <= vmin:
+                    eff_vmax = float(vmin) + 1.0
+
+        fig, ax = plt.subplots(figsize=(6, 5))
+        im = ax.imshow(masked, vmin=vmin, vmax=eff_vmax, cmap=cmap)
+        fig.colorbar(im, ax=ax, label=label)
+        parts = tag.split("_")
+        y_tag = parts[0] if len(parts) >= 1 else "Source"
+        x_tag = parts[1] if len(parts) >= 2 else "Target"
+        ax.set_xlabel(f"{x_tag} State")
+        ax.set_ylabel(f"{y_tag} State")
+        ax.set_xticks(range(mat.shape[1]))
+        ax.set_yticks(range(mat.shape[0]))
+        ax.set_xticklabels(
+            [str(i) for i in range(mat.shape[1])], rotation=45, ha="right"
+        )
+        ax.set_yticklabels([str(i) for i in range(mat.shape[0])])
+        plt.tight_layout()
+        return fig, ax
 
     def _run_msm_for_pair(
         self, x_vals: np.ndarray, y_vals: np.ndarray, suffix: str = ""
@@ -479,40 +648,45 @@ class MSMPlotter(TimeseriesSimplePlotter):
         Execute KDE FES estimation, BFGS minima finding, reference matching, and
         MFPT matrix plotting for a single 2-D coordinate pair.
 
+        Preserves original NaN spacing and optional 2-D ``(N, T)`` trajectory
+        chunk boundaries when computing MSM transition counts and MFPT matrices.
+
         Parameters
         ----------
         x_vals : numpy.ndarray
-            1-D array of first coordinate values.
+            1-D ``(T,)`` or 2-D ``(N, T)`` array of first coordinate values.
         y_vals : numpy.ndarray
-            1-D array of second coordinate values.
+            1-D ``(T,)`` or 2-D ``(N, T)`` array of second coordinate values.
         suffix : str, optional
             Filename/metric suffix when multiple coordinate pairs are evaluated.
         """
         tag_suffix = f"_{suffix}" if suffix else ""
-        x_flat = np.asarray(x_vals, dtype=np.float64).reshape(-1)
-        y_flat = np.asarray(y_vals, dtype=np.float64).reshape(-1)
+        x_raw = np.asarray(x_vals, dtype=np.float64)
+        y_raw = np.asarray(y_vals, dtype=np.float64)
+        x_flat = x_raw.reshape(-1)
+        y_flat = y_raw.reshape(-1)
         finite_mask = np.isfinite(x_flat) & np.isfinite(y_flat)
-        x_vals = x_flat[finite_mask]
-        y_vals = y_flat[finite_mask]
-        if x_vals.size == 0:
+        x_finite = x_flat[finite_mask]
+        y_finite = y_flat[finite_mask]
+        if x_finite.size == 0:
             self.log_warn(
                 f"MSMPlotter: no finite samples available{tag_suffix}; skipping."
             )
             return
 
-        self._save_data(x_vals, f"x{tag_suffix}")
-        self._save_data(y_vals, f"y{tag_suffix}")
+        self._save_data(x_finite, f"x{tag_suffix}")
+        self._save_data(y_finite, f"y{tag_suffix}")
 
-        kde = self._build_kde(x_vals, y_vals)
-        fig, ax, fes = self._plot_kde(kde, x_vals, y_vals)
+        kde = self._build_kde(x_finite, y_finite)
+        fig, ax, fes = self._plot_kde(kde, x_finite, y_finite)
         self._save_data(fes, f"fes{tag_suffix}")
 
         bounds = (
             ((-np.pi, np.pi), (-np.pi, np.pi))
             if self.periodic
             else (
-                (float(np.min(x_vals)), float(np.max(x_vals))),
-                (float(np.min(y_vals)), float(np.max(y_vals))),
+                (float(np.min(x_finite)), float(np.max(x_finite))),
+                (float(np.min(y_finite)), float(np.max(y_finite))),
             )
         )
         min_points, _ = self._find_kde_minima(kde, bounds)
@@ -572,21 +746,24 @@ class MSMPlotter(TimeseriesSimplePlotter):
                 msm_centers = correct_minima
 
         if len(msm_centers) > 1:
-            traj_2d = np.stack([x_vals.reshape(-1), y_vals.reshape(-1)], axis=-1)
+            if x_raw.ndim == 2 and y_raw.shape == x_raw.shape:
+                traj_for_msm = np.stack([x_raw, y_raw], axis=-1)
+            else:
+                traj_for_msm = np.stack([x_flat, y_flat], axis=-1)
             transition_counts, transition_matrix, mfpt_matrix = (
-                self._compute_msm_matrices(traj_2d, msm_centers, lag=int(self.lag))
+                self._compute_msm_matrices(traj_for_msm, msm_centers, lag=int(self.lag))
             )
             self._save_data(transition_counts, f"transition_counts{tag_suffix}")
             self._save_data(transition_matrix, f"transition_matrix{tag_suffix}")
             self._save_data(mfpt_matrix, f"mfpt_matrix{tag_suffix}")
 
-            for mat_name, mat_data, label in [
-                ("transition_counts", transition_counts, "Transition Counts"),
-                ("transition_matrix", transition_matrix, "Transition Matrix"),
-                ("mfpt_matrix", mfpt_matrix, "MFPT Matrix"),
+            for mat_name, mat_data, label, vmax_val in [
+                ("transition_counts", transition_counts, "Transition Counts", None),
+                ("transition_matrix", transition_matrix, "Transition Matrix", 1.0),
+                ("mfpt_matrix", mfpt_matrix, "MFPT Matrix (frames)", None),
             ]:
                 fig_m, _ = self._plot_matrix(
-                    mat_data, label=label, tag="Source_Target"
+                    mat_data, label=label, tag="Source_Target", vmin=0.0, vmax=vmax_val
                 )
                 self.log_image(fig_m, f"{mat_name}{tag_suffix}")
                 plt.close(fig_m)
@@ -635,8 +812,10 @@ class MSMPlotter(TimeseriesSimplePlotter):
                 )
                 continue
             suffix = spec.get("name", "") if len(specs) > 1 else ""
-            self._run_msm_for_pair(
-                np.asarray(vals[x_key], dtype=np.float64).reshape(-1),
-                np.asarray(vals[y_key], dtype=np.float64).reshape(-1),
-                suffix=suffix,
-            )
+            x_arr = np.asarray(vals[x_key], dtype=np.float64)
+            y_arr = np.asarray(vals[y_key], dtype=np.float64)
+            if x_arr.ndim > 2:
+                x_arr = x_arr.reshape(-1, x_arr.shape[-1])
+            if y_arr.ndim > 2:
+                y_arr = y_arr.reshape(-1, y_arr.shape[-1])
+            self._run_msm_for_pair(x_arr, y_arr, suffix=suffix)

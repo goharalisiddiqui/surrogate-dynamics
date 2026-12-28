@@ -240,7 +240,7 @@ Used when initializing from scratch (`pretrain_weights: null`) or as explicit co
 
 | Option | Type | Default (`_OPTIONAL_ARGS` / From-Scratch Fallback) | Description |
 | :--- | :--- | :--- | :--- |
-| `patch_length` | `int \| None` | `None` / `min(8, context_length)` | Patch size along the time axis. |
+| `patch_length` | `int \| None` | `None` / `min(8, max(1, context_length // 2))` | Patch size along the time axis (always strictly `< context_length` when `context_length > 1`). |
 | `patch_stride` | `int \| None` | `None` / `patch_length` | Stride between consecutive patches. |
 | `d_model` | `int \| None` | `None` / `16` | Encoder hidden dimension. |
 | `num_layers` | `int \| None` | `None` / `3` | Number of encoder TTM mixer layers. |
@@ -258,7 +258,7 @@ Used when initializing from scratch (`pretrain_weights: null`) or as explicit co
 | `resolution_prefix_tuning` | `bool \| None` | `None` / `False` | Enable frequency/resolution prefix token tuning (`freq_token`). |
 | `scaling` | `str \| bool \| None` | `None` / `"std"` | Internal instance normalization mode (`"std"`, `"mean"`, or `False`/None). |
 | `loss` | `str` | `"mse"` | Built-in TTM loss (`"mse"`, `"mae"`, `"pinball"`, etc.). |
-| `multi_quantile_head` | `bool \| None` | `None` / `False` | Enable multi-quantile forecast head predicting `quantile_levels` (compatible with `ModifiedQuantile` likelihood). |
+| `multi_quantile_head` | `bool \| None` | `None` / `False` | Enable multi-quantile forecast head predicting `quantile_levels` (routes training loss through quantile/pinball loss and stays trainable when `lora: True`; compatible with `ModifiedQuantile` likelihood). |
 | `quantile_levels` | `tuple[float, ...]` | `(0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)` | Quantile levels predicted when `multi_quantile_head: True`. |
 
 ---

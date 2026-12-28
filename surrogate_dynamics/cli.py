@@ -45,31 +45,36 @@ def _run_prepare_dmod(args: argparse.Namespace) -> None:
     """Execute the datamodule preparation command."""
     from surrogate_dynamics.prepare_dmod import main as prepare_dmod_main
 
-    _dispatch("surrogate-dynamics-prepare_dmod", prepare_dmod_main, args)
+    _dispatch("surrogate-dynamics-prepare", prepare_dmod_main, args)
 
 
 def _run_test(args: argparse.Namespace) -> None:
     """Execute the model evaluation command."""
-    from surrogate_dynamics.tester import main as tester_main
+    from collective_encoder.tester import test as ce_test
 
-    _dispatch("surrogate-dynamics-test", tester_main, args)
+    import surrogate_dynamics  # noqa: F401
+
+    ce_test(config_path=args.config, debug=bool(args.debug))
 
 
 def _run_predict(args: argparse.Namespace) -> None:
     """Execute the autoregressive prediction rollout command."""
-    from surrogate_dynamics.predictor import main as predict_main
+    from surrogate_dynamics.predictor import predict
 
-    _dispatch("surrogate-dynamics-predict", predict_main, args)
+    predict(config_path=args.config, debug=bool(args.debug))
 
 
 def main_prepare_dmod() -> None:
-    """Entry point for the ``surrogate-dynamics-prepare_dmod`` command."""
+    """Entry point for the ``surrogate-dynamics-prepare`` command."""
     parser = argparse.ArgumentParser(
         description="Prepare data module for surrogate dynamics model",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     _add_common_args(parser)
     _run_prepare_dmod(parser.parse_args())
+
+
+main_prepare = main_prepare_dmod
 
 
 def main_test() -> None:
@@ -114,7 +119,9 @@ def main() -> None:
     _add_common_args(train_parser)
     train_parser.set_defaults(func=_run_train)
 
-    prepare_parser = subparsers.add_parser("prepare", help="Prepare data module")
+    prepare_parser = subparsers.add_parser(
+        "prepare", aliases=["prepare_dmod"], help="Prepare data module"
+    )
     _add_common_args(prepare_parser)
     prepare_parser.set_defaults(func=_run_prepare_dmod)
 

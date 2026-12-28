@@ -2291,13 +2291,16 @@ class TinyTimeMixerStdScaler(nn.Module):
                 `(batch_size, 1, num_input_channels)`)
         """
 
-        denominator = observed_indicator.sum(self.dim, keepdim=self.keepdim)
-        denominator = denominator.clamp_min(torch.tensor(1, device=denominator.device))
-        loc = (data * observed_indicator).sum(self.dim, keepdim=self.keepdim) / denominator
+        obs = observed_indicator.to(dtype=data.dtype)
+        denominator = obs.sum(self.dim, keepdim=self.keepdim)
+        denominator = denominator.clamp_min(
+            torch.tensor(1, device=denominator.device, dtype=data.dtype)
+        )
+        loc = (data * obs).sum(self.dim, keepdim=self.keepdim) / denominator
 
-        variance = (((data - loc) * observed_indicator) ** 2).sum(self.dim, keepdim=self.keepdim) / denominator
+        variance = (((data - loc) * obs) ** 2).sum(self.dim, keepdim=self.keepdim) / denominator
         scale = torch.sqrt(variance + self.minimum_scale)
-        normalized = self.transform(data, loc, scale)
+        normalized = self.transform(data, loc, scale) * obs
         return normalized, loc, scale
 
     def transform(
@@ -2380,7 +2383,7 @@ class TinyTimeMixerMeanScaler(nn.Module):
 
         # ensure the scale is at least `self.minimum_scale`
         scale = torch.clamp(scale, min=self.minimum_scale)
-        scaled_data = data / scale
+        scaled_data = (data / scale) * observed_indicator.to(dtype=data.dtype)
 
         if not self.keepdim:
             scale = scale.squeeze(dim=self.dim)
@@ -2827,7 +2830,11 @@ class MultiQuantileHead(nn.Module):
         B, C, T = mean_hat_ct.shape
 
         x = mean_hat_ct.view(B * C, 1, T)
-        x = self.inorm(self.dw(x))
+        x = self.dw(x)
+        if T > 1:
+            x = self.inorm(x)
+        elif self.inorm.affine:
+            x = x * self.inorm.weight.view(1, -1, 1) + self.inorm.bias.view(1, -1, 1)
         h = self.act(self.pw1(x))  # [B*C,H,T]
 
         if self.mq_use_decoder_pool:

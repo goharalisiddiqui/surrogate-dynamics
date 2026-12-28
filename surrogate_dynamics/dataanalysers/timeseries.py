@@ -117,20 +117,39 @@ class TimeseriesDataAnalyser(SimpleDataAnalyser):
             isinstance(dict_slices, dict) and bool(dict_slices) and dict_total_w > 0
         )
 
-        # Only repeat per-sequence labels when they are truly sequence-level
-        # (not already flattened across sequence_length via dict_label_slices).
+        # Distinguish per-frame flattened labels from true per-sequence labels:
+        # - dict_label_slices flattened across seq_len -> unpacked below
+        # - non-dict per-frame flattened labels (width == seq_len * n_lbl_names) -> reshape
+        # - true per-sequence labels -> repeat across seq_len
         if (
             self._traj_array.ndim == 3
             and self._traj_array.shape[1] > 1
             and len(lbl_arr) == self._traj_array.shape[0]
             and len(datapoints_2d) == self._traj_array.shape[0] * self._traj_array.shape[1]
-            and not (
+        ):
+            n_seq_dim = int(self._traj_array.shape[0])
+            seq_len_dim = int(self._traj_array.shape[1])
+            dm_lbl_names = getattr(self, "datamodule_labels_list", None)
+            n_lbl_names = (
+                len(dm_lbl_names)
+                if isinstance(dm_lbl_names, (list, tuple))
+                else 0
+            )
+            is_flat_dict = (
                 has_dict_slices
                 and lbl_arr.ndim == 2
-                and lbl_arr.shape[1] == self._traj_array.shape[1] * dict_total_w
+                and lbl_arr.shape[1] == seq_len_dim * dict_total_w
             )
-        ):
-            lbl_arr = np.repeat(lbl_arr, self._traj_array.shape[1], axis=0)
+            is_flat_per_frame = (
+                not has_dict_slices
+                and lbl_arr.ndim == 2
+                and n_lbl_names > 0
+                and lbl_arr.shape[1] == seq_len_dim * n_lbl_names
+            )
+            if is_flat_per_frame:
+                lbl_arr = lbl_arr.reshape(n_seq_dim * seq_len_dim, n_lbl_names)
+            elif not is_flat_dict:
+                lbl_arr = np.repeat(lbl_arr, seq_len_dim, axis=0)
 
         self._species_ids = self._extract_species_ids(
             data, n_sequences=int(self._traj_array.shape[0])
@@ -196,8 +215,25 @@ class TimeseriesDataAnalyser(SimpleDataAnalyser):
         ) > 1
         static_cov = getattr(data, "static_covariates", None)
         if has_multi_readers and static_cov is not None:
-            sc_arr = np.asarray(static_cov)
+            sc_arr = np.asarray(static_cov, dtype=np.float64)
             if sc_arr.ndim == 2 and len(sc_arr) == n_sequences and sc_arr.shape[1] >= 1:
+                ds_args = dm_args.get("dataset_args") or {}
+                encoding = str(
+                    getattr(data, "species_covariate_encoding", None)
+                    or ds_args.get("species_covariate_encoding", "")
+                ).strip().lower()
+                n_sp_cfg = getattr(data, "num_species", None) or ds_args.get("num_species")
+                is_onehot_enc = encoding in ("onehot", "one_hot", "one-hot")
+                if not is_onehot_enc and sc_arr.shape[1] > 1:
+                    is_binary = np.all((sc_arr == 0.0) | (sc_arr == 1.0))
+                    row_sums_one = np.allclose(sc_arr.sum(axis=1), 1.0)
+                    is_onehot_enc = bool(is_binary and row_sums_one)
+                if is_onehot_enc:
+                    if n_sp_cfg is not None and 1 <= int(n_sp_cfg) <= sc_arr.shape[1]:
+                        oh_block = sc_arr[:, -int(n_sp_cfg) :]
+                    else:
+                        oh_block = sc_arr
+                    return np.argmax(oh_block, axis=-1).astype(np.int64)
                 return np.rint(sc_arr[:, -1]).astype(np.int64)
 
         return None
@@ -541,9 +577,24 @@ class TimeseriesDataAnalyser(SimpleDataAnalyser):
 
         for i, (var_name, values) in enumerate(vals.items()):
             ax = axes_flat[i]
-            c = colors[: len(values)] if isinstance(colors, list) else colors
-            ax.scatter(range(len(values)), values, marker="+", s=5, c=c)
-            ax.set_ylabel(var_name)
+            arr_v = np.asarray(values, dtype=np.float64)
+            if arr_v.ndim >= 2:
+                arr_2d = arr_v.reshape(arr_v.shape[0], -1)
+                if arr_2d.shape[1] == 1:
+                    y_vals = arr_2d[:, 0]
+                    y_label = var_name
+                else:
+                    has_finite = np.any(np.isfinite(arr_2d), axis=1)
+                    y_vals = np.full(arr_2d.shape[0], np.nan, dtype=np.float64)
+                    if np.any(has_finite):
+                        y_vals[has_finite] = np.nanmean(arr_2d[has_finite], axis=1)
+                    y_label = f"{var_name} (mean of {arr_2d.shape[1]})"
+            else:
+                y_vals = arr_v.reshape(-1)
+                y_label = var_name
+            c = colors[: len(y_vals)] if isinstance(colors, list) else colors
+            ax.scatter(range(len(y_vals)), y_vals, marker="+", s=5, c=c)
+            ax.set_ylabel(y_label)
             ax.grid(True, linestyle="--", alpha=0.3)
 
         axes_flat[-1].set_xlabel("Flattened time index")
@@ -907,11 +958,48 @@ class TimeseriesDataAnalyser(SimpleDataAnalyser):
                 finite_indices = np.flatnonzero(finite_mask)
                 max_u = min(int(self.max_embedding_points or 6000), len(finite_indices))
                 rng = np.random.default_rng(0)
-                sub_idx = (
-                    rng.choice(finite_indices, size=max_u, replace=False)
-                    if len(finite_indices) > max_u
-                    else finite_indices
-                )
+
+                # Always retain every finite frame belonging to the trajectory
+                # overlays selected by _render_2d_map so subsampling never drops overlays.
+                overlay_frames_set: List[int] = []
+                n_traj_overlay = max(0, int(self.n_embedding_trajectories or 0))
+                if n_traj_overlay > 0 and seq_len > 1:
+                    for sid in uniq_species:
+                        sp_seq_idx = np.flatnonzero(sids == sid)
+                        if len(sp_seq_idx) == 0:
+                            continue
+                        pick = sp_seq_idx[
+                            np.linspace(
+                                0,
+                                len(sp_seq_idx) - 1,
+                                num=min(n_traj_overlay, len(sp_seq_idx)),
+                                dtype=int,
+                            )
+                        ]
+                        for seq_i in pick:
+                            start_f = int(seq_i) * seq_len
+                            end_f = start_f + seq_len
+                            if np.all(finite_mask[start_f:end_f]):
+                                overlay_frames_set.extend(range(start_f, end_f))
+
+                overlay_idx = np.unique(np.asarray(overlay_frames_set, dtype=np.int64))
+                if len(finite_indices) > max_u:
+                    if len(overlay_idx) >= max_u:
+                        sub_idx = overlay_idx
+                    else:
+                        remaining = np.setdiff1d(
+                            finite_indices, overlay_idx, assume_unique=True
+                        )
+                        extra_n = min(max_u - len(overlay_idx), len(remaining))
+                        extra_idx = (
+                            rng.choice(remaining, size=extra_n, replace=False)
+                            if extra_n > 0
+                            else np.empty((0,), dtype=np.int64)
+                        )
+                        sub_idx = np.sort(np.concatenate([overlay_idx, extra_idx]))
+                else:
+                    sub_idx = finite_indices
+
                 reducer = umap.UMAP(n_components=2, random_state=0)
                 u_coords = np.full((len(flat), 2), np.nan, dtype=np.float64)
                 u_coords[sub_idx] = reducer.fit_transform(flat[sub_idx])
@@ -1188,7 +1276,10 @@ class TimeseriesDataAnalyser(SimpleDataAnalyser):
     # ------------------------------------------------------------------
 
     def _resolve_hist_element_metadata(
-        self, var_key: str, is_angle_dihedral: bool
+        self,
+        var_key: str,
+        is_angle_dihedral: bool,
+        species_id: Optional[int] = None,
     ) -> Tuple[Optional[List[List[int]]], Optional[List[int]], str]:
         """Resolve atom tuples, atomic numbers, and prefix for a topological variable."""
         key_l = str(var_key).lower()
@@ -1201,12 +1292,40 @@ class TimeseriesDataAnalyser(SimpleDataAnalyser):
         else:
             return None, None, str(var_key)
 
+        emb = getattr(self, "_embedding_model", None)
         sids = getattr(self, "_species_ids", None)
         uniq = np.unique(sids) if (sids is not None and len(sids) > 0) else np.array([])
-        sid = int(uniq[0]) if len(uniq) == 1 else None
-        emb = getattr(self, "_embedding_model", None)
+
+        if species_id is not None:
+            sid: Optional[int] = int(species_id)
+        elif len(uniq) == 1:
+            sid = int(uniq[0])
+        else:
+            sid = None
+
         topo = resolve_species_topology_indices(emb, species_id=sid)
         z_list = resolve_species_atomic_numbers(emb, species_id=sid)
+
+        # When pooling multiple species, preserve atom labels if every present
+        # species shares identical topology tuples (or if only one species provides
+        # topology metadata for this coordinate).
+        if topo.get(coord_key) is None and len(uniq) > 1:
+            per_sp_topos = [
+                resolve_species_topology_indices(emb, species_id=int(s)).get(coord_key)
+                for s in uniq
+            ]
+            per_sp_zs = [
+                resolve_species_atomic_numbers(emb, species_id=int(s)) for s in uniq
+            ]
+            non_empty = [t for t in per_sp_topos if t]
+            if non_empty:
+                first_t = non_empty[0]
+                if all(t == first_t for t in non_empty):
+                    topo = {coord_key: first_t}
+                    non_empty_z = [z for z in per_sp_zs if z is not None]
+                    if non_empty_z and all(z == non_empty_z[0] for z in non_empty_z):
+                        z_list = non_empty_z[0]
+
         return topo.get(coord_key), z_list, prefix
 
     def _render_per_element_histograms(
@@ -1226,7 +1345,10 @@ class TimeseriesDataAnalyser(SimpleDataAnalyser):
         layout = str(spec.get("per_element_layout", "grid")).strip().lower()
         ncols_req = max(1, int(spec.get("ncols", 4)))
 
-        atom_tuples, z_list, prefix = self._resolve_hist_element_metadata(var_key, is_dih)
+        spec_sid = spec.get("species_id")
+        atom_tuples, z_list, prefix = self._resolve_hist_element_metadata(
+            var_key, is_dih, species_id=spec_sid
+        )
         clean_2d, _, elem_labels = deduplicate_symmetric_columns(
             raw_arr,
             atom_tuples=atom_tuples,

@@ -4,6 +4,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
+from darts.utils.likelihood_models import QuantileRegression
 from einops import rearrange
 
 from surrogate_dynamics.finetuning import apply_lora_to_module
@@ -319,8 +320,20 @@ class TinyTimeMixer(AutoregressivePropagatorBase):
             # If channel-mixing is requested in backbone or decoder, set num_input_channels = target_dim
             eff_mode = overrides.get("mode", base_cfg.mode)
             eff_dec_mode = overrides.get("decoder_mode", base_cfg.decoder_mode)
+            self._has_new_mix_channel = (
+                (eff_mode == "mix_channel" and base_cfg.mode != "mix_channel")
+                or (
+                    eff_dec_mode == "mix_channel"
+                    and base_cfg.decoder_mode != "mix_channel"
+                )
+            )
             if eff_mode == "mix_channel" or eff_dec_mode == "mix_channel":
                 overrides["num_input_channels"] = int(self.target_dim)
+
+            self._has_new_multi_quantile_head = bool(
+                overrides.get("multi_quantile_head", base_cfg.multi_quantile_head)
+                and not getattr(base_cfg, "multi_quantile_head", False)
+            )
 
             need_new_head = bool(self.replace_head) or (
                 self.prediction_length > pretrained_pred
@@ -359,11 +372,19 @@ class TinyTimeMixer(AutoregressivePropagatorBase):
                 self.propagator.config.prediction_length
             )
         else:
+            self._has_new_mix_channel = False
+            self._has_new_multi_quantile_head = False
             # Initialize from scratch for exact (context_length, prediction_length)
+            # Ensure patch_length < context_length whenever context_length > 1
+            default_patch_len = (
+                min(8, max(1, self.context_length // 2))
+                if self.context_length > 1
+                else 1
+            )
             patch_len = int(
                 self.patch_length
                 if self.patch_length is not None
-                else min(8, max(1, self.context_length))
+                else default_patch_len
             )
             patch_str = int(
                 self.patch_stride if self.patch_stride is not None else patch_len
@@ -383,6 +404,11 @@ class TinyTimeMixer(AutoregressivePropagatorBase):
                 if self.adaptive_patching_levels is not None
                 else 0
             )
+            dec_ap_levels = int(
+                self.decoder_adaptive_patching_levels
+                if self.decoder_adaptive_patching_levels is not None
+                else 0
+            )
 
             cfg_kwargs: Dict[str, Any] = {
                 "context_length": int(self.context_length),
@@ -395,6 +421,12 @@ class TinyTimeMixer(AutoregressivePropagatorBase):
                 "num_layers": num_layers,
                 "decoder_num_layers": dec_layers,
                 "adaptive_patching_levels": ap_levels,
+                "decoder_adaptive_patching_levels": dec_ap_levels,
+                "decoder_raw_residual": bool(
+                    self.decoder_raw_residual
+                    if self.decoder_raw_residual is not None
+                    else False
+                ),
                 "expansion_factor": int(
                     self.expansion_factor if self.expansion_factor is not None else 2
                 ),
@@ -440,15 +472,55 @@ class TinyTimeMixer(AutoregressivePropagatorBase):
             target_modules = lora_cfg.get(
                 "target_modules", DEFAULT_TTM_LORA_TARGET_MODULES
             )
-            trainable_modules = lora_cfg.get("trainable_modules", None)
+            raw_trainable = lora_cfg.get("trainable_modules", None)
+            if raw_trainable is None:
+                trainable_list: List[str] = []
+            elif isinstance(raw_trainable, str):
+                trainable_list = [raw_trainable]
+            else:
+                trainable_list = list(raw_trainable)
+
+            # Keep newly initialized MultiQuantileHead and mix_channel layers trainable
+            if (
+                getattr(self.propagator, "multi_quantile_head_block", None) is not None
+                and "multi_quantile_head_block" not in trainable_list
+            ):
+                trainable_list.append("multi_quantile_head_block")
+            if (
+                getattr(self, "_has_new_mix_channel", False)
+                and "channel_feature_mixer" not in trainable_list
+            ):
+                trainable_list.append("channel_feature_mixer")
+
             summary = apply_lora_to_module(
                 self.propagator,
                 r=int(lora_cfg.get("r", 8)),
                 alpha=float(lora_cfg.get("alpha", 16.0)),
                 dropout=float(lora_cfg.get("dropout", 0.0)),
                 target_modules=target_modules,
-                trainable_modules=trainable_modules,
+                trainable_modules=trainable_list if trainable_list else None,
             )
+
+            # Ensure newly initialized channel_feature_mixer base weights are also unfrozen
+            if getattr(self, "_has_new_mix_channel", False):
+                for name, mod in self.propagator.named_modules():
+                    if name.endswith("channel_feature_mixer"):
+                        for p in mod.parameters():
+                            p.requires_grad = True
+                trainable_params = sum(
+                    p.numel()
+                    for p in self.propagator.parameters()
+                    if p.requires_grad
+                )
+                total_params = sum(p.numel() for p in self.propagator.parameters())
+                summary["trainable_params"] = trainable_params
+                summary["total_params"] = total_params
+                summary["trainable_pct"] = (
+                    100.0 * float(trainable_params) / float(total_params)
+                    if total_params > 0
+                    else 0.0
+                )
+
             self.lora_summary = summary
             self.log_info(
                 f"Applied LoRA to TinyTimeMixer: wrapped {len(summary['replaced_layers'])} "
@@ -733,24 +805,59 @@ class TinyTimeMixer(AutoregressivePropagatorBase):
         likelihood: Union[str, Dict[str, Any], Any],
         likelihood_args: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """Override or set likelihood, defaulting quantiles when multi-quantile head is active."""
+        """
+        Override or set likelihood, validating compatibility with
+        ``multi_quantile_head`` and ``quantile_levels``.
+
+        Raises
+        ------
+        ValueError
+            If a likelihood is supplied when ``multi_quantile_head=False``, if a
+            non-quantile likelihood is supplied, or if quantile count mismatches
+            ``propagator.config.quantile_levels``.
+        """
+        if likelihood is None:
+            self.likelihood = None
+            self.likelihood_args = None
+            return
+        has_mq = hasattr(self, "propagator") and bool(
+            getattr(self.propagator.config, "multi_quantile_head", False)
+        )
+        if hasattr(self, "propagator") and not has_mq:
+            self.raise_error(
+                "TinyTimeMixer requires multi_quantile_head=True to use a likelihood "
+                "model (deterministic TTM outputs point forecasts only)."
+            )
         l_args = dict(likelihood_args or {})
         if (
             self._is_quantile_likelihood_spec(likelihood)
-            and hasattr(self, "propagator")
-            and getattr(self.propagator.config, "multi_quantile_head", False)
+            and has_mq
             and "quantiles" not in l_args
+            and not (isinstance(likelihood, dict) and "quantiles" in likelihood)
         ):
             l_args.setdefault(
                 "quantiles", list(self.propagator.config.quantile_levels)
             )
         super().set_likelihood(likelihood, l_args)
+        if not isinstance(self.likelihood, QuantileRegression):
+            self.raise_error(
+                f"TinyTimeMixer only supports QuantileRegression-based likelihoods "
+                f"(or None), got {type(self.likelihood).__name__}."
+            )
+        if has_mq and len(self.likelihood.quantiles) != len(
+            self.propagator.config.quantile_levels
+        ):
+            self.raise_error(
+                f"Likelihood quantile count ({len(self.likelihood.quantiles)}) does not "
+                f"match TinyTimeMixer quantile_levels ({len(self.propagator.config.quantile_levels)})."
+            )
 
     def _forward_autoregressive(
         self,
         parsed: Dict[str, Optional[torch.Tensor]],
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Execute an autoregressive rollout across the batch of sequence windows."""
+        self._check_autoregressive_alignment()
         past_target = parsed["past_target"]
         batch_size = past_target.shape[0]
         cur_context = (
@@ -844,17 +951,53 @@ class TinyTimeMixer(AutoregressivePropagatorBase):
                     output.dtype
                 )
 
-        if q_btcq is not None and loss_name == "pinball":
+        if q_btcq is not None:
+            fut_q = future_target.to(device=q_btcq.device, dtype=q_btcq.dtype)
+            if self.likelihood is not None and isinstance(
+                self.likelihood, QuantileRegression
+            ):
+                if getattr(self.likelihood, "first", False):
+                    self.likelihood.quantiles_tensor = torch.tensor(
+                        self.likelihood.quantiles,
+                        device=q_btcq.device,
+                        dtype=q_btcq.dtype,
+                    )
+                    self.likelihood.first = False
+                elif (
+                    getattr(self.likelihood, "quantiles_tensor", None) is None
+                    or self.likelihood.quantiles_tensor.device != q_btcq.device
+                    or self.likelihood.quantiles_tensor.dtype != q_btcq.dtype
+                ):
+                    self.likelihood.quantiles_tensor = torch.tensor(
+                        self.likelihood.quantiles,
+                        device=q_btcq.device,
+                        dtype=q_btcq.dtype,
+                    )
+                sample_weight = None
+                if mask is not None:
+                    mask_q = mask.to(device=q_btcq.device, dtype=q_btcq.dtype)
+                    sample_weight = mask_q / mask_q.mean().clamp_min(1e-12)
+                try:
+                    loss_res = self.likelihood.compute_loss(
+                        q_btcq, fut_q, sample_weight
+                    )
+                except TypeError:
+                    loss_res = self.likelihood.compute_loss(q_btcq, fut_q)
+                if isinstance(loss_res, tuple):
+                    return loss_res
+                return loss_res, {}
+
             q_levels = torch.tensor(
                 self.propagator.config.quantile_levels,
                 device=q_btcq.device,
                 dtype=q_btcq.dtype,
             ).view(1, 1, 1, -1)
-            errors = future_target.to(dtype=q_btcq.dtype).unsqueeze(-1) - q_btcq
+            errors = fut_q.unsqueeze(-1) - q_btcq
             pinball = torch.maximum(q_levels * errors, (q_levels - 1.0) * errors)
             if mask is not None:
-                pinball = pinball * mask.unsqueeze(-1)
-                denom = (mask.sum() * q_btcq.shape[-1]).clamp_min(1.0)
+                mask_q = mask.to(device=q_btcq.device, dtype=q_btcq.dtype)
+                pinball = pinball * mask_q.unsqueeze(-1)
+                denom = (mask_q.sum() * q_btcq.shape[-1]).clamp_min(1.0)
                 loss = pinball.sum() / denom
             else:
                 loss = pinball.mean()

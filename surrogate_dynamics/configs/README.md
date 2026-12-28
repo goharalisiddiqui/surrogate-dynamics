@@ -23,8 +23,8 @@ Every run recursively merges `defaults.yaml` <- `<user_config.yaml>` <- `debug.y
 | `overwrite` | `bool` | `False` | Yes | Allow overwriting an existing `<outfolder>_<nexp>` directory. |
 | `output_to_file` | `bool` | `False` | Yes (`dmod`/`trainer`) | Redirect stdout/stderr to `<run_dir>/out.txt`. |
 | `debug` | `bool` | `False` | No | Apply `debug.yaml` overrides (equivalent to passing `--debug` on the CLI). |
-| `save_checkpoint` | `bool` | `True` (`dmod`) / `False` (`trainer`, `predictor`) | No | Persist Lightning model checkpoints under `<run_dir>/checkpoints/`. |
-| `save_serial_model` | `bool` | `False` | No | Export a serialized model file after training. |
+| `save_checkpoint` | `bool` | `True` (`dmod`) / `False` (`trainer`) | No | Persist Lightning model checkpoints under `<run_dir>/checkpoints/`. |
+| `save_serial_model` | `bool` | `False` (`dmod`, `trainer`) | No | Export a serialized model file after training. |
 
 ---
 
@@ -79,9 +79,6 @@ Used with `surrogate-dynamics-train` to train a propagator from scratch or fine-
 | `normIn` | `bool` | `False` | Enable DataModule-based input normalization inside the model *(must be `False` for `MOIRAI2` and `TTM`, which use internal scaling)*. |
 | `nogpu` | `bool` | `False` | Force CPU execution even if CUDA GPUs are available. |
 | `export_latent` | `bool` | `False` | Export latent arrays after training. |
-| `wandb` | `bool` | `False` | Enable Weights & Biases logging. |
-| `wandb_project` | `str \| None` | `None` | W&B project name. |
-| `wandb_entity` | `str \| None` | `None` | W&B team/entity name. |
 | `load_datamodule` | `str \| None` | `None` | Path to a prepared DataModule run directory containing `datamodule.pth`. When set, only `batch_size`, `val_batch_size`, `test_batch_size`, and `num_workers` may be overridden in `datamodule_args`. |
 | `model_type` *(alias: `network_type`)* | `str` | *(required)* | Registered propagator identifier (`DARTS`, `MOIRAI2`, `TTM`; see [`propagators/README.md`](../propagators/README.md)). |
 | `model_args` *(alias: `network_args`)* | `dict` | `{}` | Model configuration dictionary. |
@@ -91,7 +88,7 @@ Used with `surrogate-dynamics-train` to train a propagator from scratch or fine-
 
 ## 4. Long-Trajectory Autoregressive Prediction (`predictor/defaults.yaml`)
 
-Used with `surrogate-dynamics-predict` ([`predictor.py`](../predictor.py)) to run arbitrary-length free-running autoregressive rollouts starting from a warmup window in `load_datamodule`, stream rollout chunks to `test_plotters`, and save `prediction.npy` and `warmup.npy` inside `<run_dir>`.
+Used with `surrogate-dynamics-predict` ([`predictor.py`](../predictor.py)) to run arbitrary-length free-running autoregressive rollouts starting from a warmup window in `load_datamodule`, stream rollout chunks to `test_plotters`, and save `prediction.npy`, `warmup.npy`, `metrics.yaml`, and resolved `run_config.yaml` inside `<run_dir>`.
 
 ```yaml
 outpath: ./md17/forecast/timesfm_lora/run_2/predict_runs
@@ -138,8 +135,8 @@ test_plotters:
 | `precision` | `str \| None` | `null` | Inference precision: `"fp64"`, `"fp32"`, or `"bf16"` (runs rollout under `torch.autocast(..., dtype=torch.bfloat16)` with FP32 weights; `"bf16-true"` is also accepted). When `null`, inherits `precision` from `load_model`'s `run_config.yaml` (defaulting to `"fp64"`). |
 | `likelihood` | `str \| dict \| None` | `null` | Optional inference-time likelihood override applied via `model.set_likelihood()` without retraining (see [`likelihoods/README.md`](../likelihoods/README.md)). |
 | `likelihood_args` | `dict \| None` | `null` | Arguments for `likelihood`. Supports `mu_data_file: "auto"` (and `var_data_file: "auto"`) to compute per-dimension variance automatically from `load_datamodule`. |
-| `inference_settings` | `dict \| None` | `None` | Optional runtime inference settings forwarded to `model.set_inference_settings(**inference_settings)`. |
-| `test_plotters` | `list[dict] \| dict \| None` | `null` | Test plotters run on the generated rollout. Must **not** specify `labels_selection` or `labels:*` references (validated before execution). |
+| `inference_settings` | `dict` | `{}` | Optional runtime inference settings forwarded to `model.set_inference_settings(**inference_settings)`. |
+| `test_plotters` | `list[dict] \| dict \| None` | `null` | Test plotters run on the generated rollout. Must **not** specify `labels_selection`, `decoded_values` with `source_dict: "labels"`, or `labels:*` references (validated before execution). |
 
 ---
 

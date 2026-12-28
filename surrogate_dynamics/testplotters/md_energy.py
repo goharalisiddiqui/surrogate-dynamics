@@ -4,7 +4,69 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from surrogate_dynamics.testplotters.simple import TimeseriesSimplePlotter
-from surrogate_dynamics.topology_utils import _canonical_atom_tuple
+from surrogate_dynamics.topology_utils import (
+    _canonical_atom_tuple,
+    resolve_species_atomic_numbers,
+)
+
+# Unambiguous two-letter ions/halogens/metals safe to infer from PDB atom names
+_TWO_LETTER_SAFE_ELEMENTS = {
+    "CL": "Cl",
+    "BR": "Br",
+    "NA": "Na",
+    "MG": "Mg",
+    "ZN": "Zn",
+    "FE": "Fe",
+    "CU": "Cu",
+    "MN": "Mn",
+    "NI": "Ni",
+    "SI": "Si",
+    "AL": "Al",
+    "LI": "Li",
+    "SE": "Se",
+}
+
+# Ambiguous two-letter symbols that collide with standard biomolecular PDB atom
+# names (e.g., CA=C-alpha, CD=C-delta, HG=H-gamma, HE=H-epsilon, NE=N-epsilon,
+# OG=O-gamma, CE=C-epsilon, ND=N-delta, SG=S-gamma). Only map to the 2-letter
+# element when the residue name itself explicitly identifies the ion/element.
+_RESIDUE_GATED_TWO_LETTER: Dict[str, Tuple[str, set]] = {
+    "CA": ("Ca", {"CA", "CAL", "CA2", "C0"}),
+    "CD": ("Cd", {"CD", "CD2"}),
+    "HG": ("Hg", {"HG", "HG2"}),
+    "HE": ("He", {"HE"}),
+    "NE": ("Ne", {"NE"}),
+    "CO": ("Co", {"CO", "CO2", "3CO"}),
+    "CS": ("Cs", {"CS"}),
+}
+
+_SINGLE_LETTER_ORGANIC_ELEMENTS = {"C", "H", "N", "O", "S", "P", "F", "I", "B", "K"}
+
+_ATOMIC_NUM_TO_SYMBOL: Dict[int, str] = {
+    1: "H",
+    5: "B",
+    6: "C",
+    7: "N",
+    8: "O",
+    9: "F",
+    11: "Na",
+    12: "Mg",
+    14: "Si",
+    15: "P",
+    16: "S",
+    17: "Cl",
+    19: "K",
+    20: "Ca",
+    25: "Mn",
+    26: "Fe",
+    27: "Co",
+    28: "Ni",
+    29: "Cu",
+    30: "Zn",
+    34: "Se",
+    35: "Br",
+    53: "I",
+}
 
 
 def _import_openmm():
@@ -260,10 +322,118 @@ class InternalEnergyPlotter(TimeseriesSimplePlotter):
                 return matches[0]
         return None
 
+    @staticmethod
+    def _infer_element_symbol(atom_name: str, resname: str = "") -> str:
+        """
+        Infer a chemical element symbol from a PDB atom name and residue name
+        when explicit ``atom.element`` metadata is absent.
+
+        Prevents biomolecular PDB atom names (e.g., ``CA``, ``CB``, ``CD``,
+        ``CE``, ``HG``, ``HE``, ``NE``, ``NH``, ``ND``, ``OG``, ``SG``) from
+        being mis-mapped to heavy periodic-table elements (Calcium, Cadmium,
+        Mercury, Helium, Neon, Oganesson, etc.), while preserving genuine
+        halogens and metal ions (``CL``, ``BR``, ``NA``, ``MG``, ``ZN``,
+        ``FE``, ``CU``, ``MN``, ``K``, and ``CA`` in ``CA``/``CAL`` residues).
+
+        Parameters
+        ----------
+        atom_name : str
+            PDB atom name (e.g. ``"CA"``, ``"1HB2"``, ``"CL"``, ``"OG1"``).
+        resname : str, optional
+            PDB residue name (e.g. ``"ALA"``, ``"SER"``, ``"CAL"``).
+
+        Returns
+        -------
+        str
+            Title-cased chemical element symbol (e.g. ``"C"``, ``"H"``, ``"Cl"``, ``"Ca"``).
+        """
+        alpha_chars = "".join(c for c in str(atom_name or "") if c.isalpha()).upper()
+        res_upper = str(resname or "").strip().upper()
+        if not alpha_chars:
+            return "C"
+
+        if len(alpha_chars) >= 2:
+            prefix2 = alpha_chars[:2]
+            if prefix2 in _RESIDUE_GATED_TWO_LETTER:
+                sym, allowed_res = _RESIDUE_GATED_TWO_LETTER[prefix2]
+                if res_upper in allowed_res:
+                    return sym
+            elif prefix2 in _TWO_LETTER_SAFE_ELEMENTS:
+                return _TWO_LETTER_SAFE_ELEMENTS[prefix2]
+
+        first = alpha_chars[0]
+        if first in _SINGLE_LETTER_ORGANIC_ELEMENTS:
+            return first
+        return first
+
+    def _build_topology_from_metadata(self, datareader: Any) -> Tuple[Any, List[int]]:
+        """
+        Fallback OpenMM Topology builder for ``MD17`` or closed datareaders
+        (after ``release_reader_memory()``) where no MDAnalysis Universe or PDB
+        file is available.
+        """
+        _, app, _, _, _ = _import_openmm()
+        elem_symbols = None
+        if datareader is not None and hasattr(datareader, "get_element_symbols"):
+            try:
+                elem_symbols = datareader.get_element_symbols()
+            except Exception:
+                elem_symbols = None
+        if not elem_symbols:
+            elem_symbols = getattr(self.datamodule, "element_symbols", None)
+        if not elem_symbols:
+            z_list = resolve_species_atomic_numbers(self.embedding_model)
+            if z_list:
+                elem_symbols = [_ATOMIC_NUM_TO_SYMBOL.get(int(z), "C") for z in z_list]
+        if not elem_symbols:
+            self.raise_error(
+                "Could not build OpenMM topology: neither an open MDAnalysis "
+                "Universe/topology_file nor cached element symbols were available."
+            )
+
+        resname = str(
+            getattr(datareader, "dataset_name", None)
+            or getattr(datareader, "name", None)
+            or "MOL"
+        ).upper()
+        top = app.Topology()
+        chain = top.addChain()
+        residue = top.addResidue(resname, chain, id="1")
+        omm_atoms: List[Any] = []
+        for idx, sym in enumerate(elem_symbols):
+            clean_sym = str(sym).strip().capitalize()
+            elem = app.Element.getBySymbol(clean_sym)
+            omm_atoms.append(top.addAtom(f"{clean_sym}{idx}", elem, residue))
+
+        raw_bonds = None
+        if datareader is not None and hasattr(datareader, "get_bonds"):
+            try:
+                raw_bonds = datareader.get_bonds()
+            except Exception:
+                raw_bonds = None
+        if not raw_bonds:
+            raw_bonds = getattr(self.datamodule, "bonds", None)
+        if not raw_bonds and getattr(self.embedding_model, "decoder_net", None) is not None:
+            raw_bonds = np.asarray(self.embedding_model.decoder_net.bond_index)
+
+        seen_edges = set()
+        if raw_bonds is not None:
+            for bi, bj in raw_bonds:
+                i, j = int(bi), int(bj)
+                edge = (min(i, j), max(i, j))
+                if i == j or edge in seen_edges:
+                    continue
+                if 0 <= i < len(omm_atoms) and 0 <= j < len(omm_atoms):
+                    seen_edges.add(edge)
+                    top.addBond(omm_atoms[i], omm_atoms[j])
+
+        return top, list(range(len(omm_atoms)))
+
     def _build_openmm_topology(self) -> Tuple[Any, List[int]]:
         """
         Construct an :class:`openmm.app.Topology` for the solute molecule from
-        ``self.datamodule.datareader`` and return the mapping from selected atom
+        ``self.datamodule.datareader`` (with fallback to cached metadata for
+        ``MD17`` or closed readers) and return the mapping from selected atom
         indices ``0..N_sel-1`` to OpenMM particle indices.
         """
         _, app, _, _, _ = _import_openmm()
@@ -277,14 +447,12 @@ class InternalEnergyPlotter(TimeseriesSimplePlotter):
         u = getattr(datareader, "u", None)
         mol = getattr(datareader, "mol", None)
         if u is None or mol is None:
+            top_file = getattr(datareader, "topology_file", None)
+            if top_file is None:
+                return self._build_topology_from_metadata(datareader)
             import MDAnalysis as mda
 
-            top_file = getattr(datareader, "topology_file", None)
             selection = getattr(datareader, "selection", "all")
-            if top_file is None:
-                self.raise_error(
-                    "Could not find 'u'/'mol' or 'topology_file' on datamodule.datareader."
-                )
             u = mda.Universe(top_file)
             mol = u.select_atoms(selection)
 
@@ -299,24 +467,16 @@ class InternalEnergyPlotter(TimeseriesSimplePlotter):
             if seg_key not in chain_map:
                 chain_map[seg_key] = top.addChain(id=seg_key or None)
             res_key = (seg_key, int(res.resid))
-            res_map[res_key] = top.addResidue(res.resname, chain_map[seg_key], id=str(res.resid))
+            res_map[res_key] = top.addResidue(
+                res.resname, chain_map[seg_key], id=str(res.resid)
+            )
 
         for atom in solute:
             el_sym = (getattr(atom, "element", "") or "").strip()
             if not el_sym:
-                alpha_chars = "".join([c for c in atom.name if c.isalpha()])
-                # Try two-letter TitleCase symbol first (e.g. Cl, Na, Fe), then single letter
-                if len(alpha_chars) >= 2:
-                    cand2 = alpha_chars[:2].capitalize()
-                    try:
-                        app.Element.getBySymbol(cand2)
-                        el_sym = cand2
-                    except KeyError:
-                        el_sym = alpha_chars[0].upper()
-                elif len(alpha_chars) == 1:
-                    el_sym = alpha_chars[0].upper()
-                else:
-                    el_sym = "C"
+                el_sym = self._infer_element_symbol(
+                    atom.name, getattr(atom, "resname", "")
+                )
             else:
                 el_sym = el_sym.capitalize()
             elem = app.Element.getBySymbol(el_sym)
@@ -325,16 +485,27 @@ class InternalEnergyPlotter(TimeseriesSimplePlotter):
             atom_map[int(atom.index)] = omm_atom
 
         solute_indices = {int(idx) for idx in solute.indices}
+        seen_bonds = set()
         if hasattr(u, "bonds") and len(u.bonds) > 0:
             for bond in u.bonds:
                 i, j = int(bond.indices[0]), int(bond.indices[1])
-                if i in solute_indices and j in solute_indices:
+                edge = (min(i, j), max(i, j))
+                if (
+                    i != j
+                    and edge not in seen_bonds
+                    and i in solute_indices
+                    and j in solute_indices
+                ):
+                    seen_bonds.add(edge)
                     top.addBond(atom_map[i], atom_map[j])
         else:
             decoder_bonds = np.asarray(self.embedding_model.decoder_net.bond_index)
             for bi, bj in decoder_bonds:
                 ui, uj = int(mol.indices[int(bi)]), int(mol.indices[int(bj)])
-                top.addBond(atom_map[ui], atom_map[uj])
+                edge = (min(ui, uj), max(ui, uj))
+                if ui != uj and edge not in seen_bonds:
+                    seen_bonds.add(edge)
+                    top.addBond(atom_map[ui], atom_map[uj])
 
         sel_to_omm = [atom_map[int(idx)].index for idx in mol.indices]
         return top, sel_to_omm
@@ -504,7 +675,8 @@ class InternalEnergyPlotter(TimeseriesSimplePlotter):
             bond_distances = bond_distances * 0.1
         diff = bond_distances - self.bond_r0[np.newaxis, :]
         energies = 0.5 * self.bond_k[np.newaxis, :] * (diff**2)
-        return np.sum(energies, axis=1)
+        has_valid = np.any(np.isfinite(energies), axis=1)
+        return np.where(has_valid, np.nansum(energies, axis=1), np.nan)
 
     def calculate_angle_energies(self, decoded: Dict[str, np.ndarray]) -> np.ndarray:
         """
@@ -516,7 +688,8 @@ class InternalEnergyPlotter(TimeseriesSimplePlotter):
             angle_values = angle_values[:, self._angle_cols]
         diff = angle_values - self.angle_theta0[np.newaxis, :]
         energies = 0.5 * self.angle_k[np.newaxis, :] * (diff**2)
-        return np.sum(energies, axis=1)
+        has_valid = np.any(np.isfinite(energies), axis=1)
+        return np.where(has_valid, np.nansum(energies, axis=1), np.nan)
 
     def calculate_dihedral_energies(
         self, decoded: Dict[str, np.ndarray]
@@ -533,13 +706,20 @@ class InternalEnergyPlotter(TimeseriesSimplePlotter):
         dihedral_angles = np.arctan2(dihedral_sin, dihedral_cos)
         n_frames = dihedral_angles.shape[0]
         total_torsion = np.zeros(n_frames, dtype=np.float64)
+        any_finite = np.zeros(n_frames, dtype=bool)
+        has_terms = any(len(terms) > 0 for terms in self.torsion_terms)
 
         for d_idx, terms in enumerate(self.torsion_terms):
+            if not terms:
+                continue
             phi = dihedral_angles[:, d_idx]
+            valid_phi = np.isfinite(phi)
+            any_finite |= valid_phi
             for periodicity, phase_rad, k_val in terms:
-                total_torsion += k_val * (
-                    1.0 + np.cos(periodicity * phi - phase_rad)
-                )
+                term_e = k_val * (1.0 + np.cos(periodicity * phi - phase_rad))
+                total_torsion += np.where(valid_phi, term_e, 0.0)
+        if has_terms:
+            total_torsion = np.where(any_finite, total_torsion, np.nan)
         return total_torsion
 
     def calculate_total_energies(
@@ -653,12 +833,18 @@ class InternalEnergyPlotter(TimeseriesSimplePlotter):
         meta : Any
             Accumulated metadata.
         """
-        species_ids = (
-            meta.get("species_id")
-            if isinstance(meta, dict) and "species_id" in meta
-            else None
-        )
-        decoded_pred = self._decode_predictions(pred, species_ids=species_ids)
+        super().plot(data=data, latent=latent, pred=pred, labels=labels, meta=meta)
+
+        species_ids = self._extract_species_ids(data=data, labels=labels, meta=meta)
+        expected_key = (id(pred), self._species_ids_cache_key(species_ids))
+        cached_decoded = getattr(self, "_last_decoded_pred", None)
+        if (
+            cached_decoded is not None
+            and getattr(self, "_last_decoded_pred_key", None) == expected_key
+        ):
+            decoded_pred = cached_decoded
+        else:
+            decoded_pred = self._decode_predictions(pred, species_ids=species_ids)
         if not isinstance(decoded_pred, dict):
             self.raise_error(
                 f"{type(self).__name__} expected decoded predictions to be a "
@@ -675,11 +861,15 @@ class InternalEnergyPlotter(TimeseriesSimplePlotter):
         self._save_data(angle_e, "angle_energies")
         self._save_data(dihedral_e, "dihedral_energies")
 
-        self.set_metric("mean_total_energy", float(np.mean(total_e)))
-        self.set_metric("std_total_energy", float(np.std(total_e)))
-        self.set_metric("median_total_energy", float(np.median(total_e)))
-        self.set_metric("mean_bond_energy", float(np.mean(bond_e)))
-        self.set_metric("mean_angle_energy", float(np.mean(angle_e)))
-        self.set_metric("mean_dihedral_energy", float(np.mean(dihedral_e)))
+        def _nan_stat(arr: np.ndarray, fn: Any) -> float:
+            finite = arr[np.isfinite(arr)]
+            return float(fn(finite)) if finite.size > 0 else float("nan")
+
+        self.set_metric("mean_total_energy", _nan_stat(total_e, np.mean))
+        self.set_metric("std_total_energy", _nan_stat(total_e, np.std))
+        self.set_metric("median_total_energy", _nan_stat(total_e, np.median))
+        self.set_metric("mean_bond_energy", _nan_stat(bond_e, np.mean))
+        self.set_metric("mean_angle_energy", _nan_stat(angle_e, np.mean))
+        self.set_metric("mean_dihedral_energy", _nan_stat(dihedral_e, np.mean))
 
         self._plot_energy_trajectories(total_e, bond_e, angle_e, dihedral_e)

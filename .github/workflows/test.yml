@@ -27,13 +27,14 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install "torch>=2.5.0,<3.0.0" --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-cache-dir "git+https://github.com/goharalisiddiqui/gslibs.git@main"
+          pip install --no-cache-dir "git+https://github.com/goharalisiddiqui/collective-encoder.git@dev"
           pip install -e ".[dev]"
-          pip install --no-cache-dir --force-reinstall --no-deps "git+https://github.com/goharalisiddiqui/gslibs.git@main"
 
       - name: Lint & type-check repository
         run: |
           ruff check surrogate_dynamics tests
-          mypy --follow-imports=silent surrogate_dynamics/predictor.py surrogate_dynamics/topology_utils.py surrogate_dynamics/finetuning/lora.py
+          mypy --follow-imports=silent surrogate_dynamics/predictor.py surrogate_dynamics/topology_utils.py surrogate_dynamics/finetuning/lora.py surrogate_dynamics/cli.py surrogate_dynamics/utils.py surrogate_dynamics/likelihoods/resolver.py surrogate_dynamics/likelihoods/variance_stats.py
 
       - name: Run interface contract tests
         run: |

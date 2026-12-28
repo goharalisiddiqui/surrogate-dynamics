@@ -4,8 +4,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 from collective_encoder.testplotters.base import BaseTestPlotter
 
-from surrogate_dynamics.utils import calculate_transfer_matrix
-
 
 class TransferOperatorPlotter(BaseTestPlotter):
     r"""
@@ -46,6 +44,7 @@ class TransferOperatorPlotter(BaseTestPlotter):
         "n_modes": 5,
         "center_data": False,
         "skip_stationary_mode": True,
+        "regularization": 0.0,
     })
 
     def collection_list(self) -> List[str]:
@@ -92,11 +91,11 @@ class TransferOperatorPlotter(BaseTestPlotter):
 
         if arr.ndim == 2:
             valid_rows = np.all(np.isfinite(arr), axis=1)
-            arr = arr[valid_rows]
-            if arr.shape[0] == 0:
+            if not np.any(valid_rows):
                 return None
             if self.center_data:
-                arr = arr - np.mean(arr, axis=0, keepdims=True)
+                mean_vec = np.mean(arr[valid_rows], axis=0, keepdims=True)
+                arr = arr - mean_vec
         else:
             flat = arr.reshape(-1, arr.shape[-1])
             finite_mask = np.all(np.isfinite(flat), axis=1)
@@ -106,6 +105,88 @@ class TransferOperatorPlotter(BaseTestPlotter):
                 mean_vec = np.mean(flat[finite_mask], axis=0, keepdims=True)
                 arr = arr - mean_vec[np.newaxis, :, :]
         return arr
+
+    @staticmethod
+    def _extract_lagged_pairs(
+        trajectory: np.ndarray, lag: int
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Extract finite lagged snapshot pairs ``(X_t, X_{t+lag})`` while preserving
+        exact lag spacing across NaN entries and 3-D sequence boundaries.
+        """
+        arr = np.asarray(trajectory, dtype=np.float64)
+        if arr.ndim == 2:
+            if arr.shape[0] <= lag:
+                raise ValueError(
+                    f"Trajectory length ({arr.shape[0]}) must exceed lag ({lag})."
+                )
+            x_t = arr[:-lag]
+            x_t1 = arr[lag:]
+        elif arr.ndim == 3:
+            if arr.shape[1] <= lag:
+                raise ValueError(
+                    f"Sequence length ({arr.shape[1]}) must exceed lag ({lag})."
+                )
+            x_t = arr[:, :-lag, :].reshape(-1, arr.shape[-1])
+            x_t1 = arr[:, lag:, :].reshape(-1, arr.shape[-1])
+        else:
+            raise ValueError(
+                f"Expected 2-D (T, D) or 3-D (N, T, D) trajectory, got shape {arr.shape}."
+            )
+
+        valid = np.all(np.isfinite(x_t), axis=1) & np.all(np.isfinite(x_t1), axis=1)
+        x_t = x_t[valid]
+        x_t1 = x_t1[valid]
+        if x_t.shape[0] == 0:
+            raise ValueError(
+                "No finite lagged snapshot pairs available to estimate transfer matrix."
+            )
+        return x_t, x_t1
+
+    def _compute_transfer_matrix(
+        self, trajectory: np.ndarray, lag: int
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Estimate the transfer matrix ``K(lag)`` directly via SVD / ridge-regularized
+        least squares on lagged pairs ``(X_t, X_{t+lag})`` without squaring the
+        condition number via normal equations ``X_t^T X_t``.
+
+        Returns
+        -------
+        tuple of (numpy.ndarray, numpy.ndarray)
+            ``(transfer_matrix, X_t)`` where ``X_t`` holds the finite snapshot
+            matrix used to verify stationary-mode eigenvectors.
+        """
+        x_t, x_t1 = self._extract_lagged_pairs(trajectory, lag)
+        reg = float(getattr(self, "regularization", 0.0) or 0.0)
+        if reg > 0.0:
+            u, s, vt = np.linalg.svd(x_t, full_matrices=False)
+            filt = s / (s**2 + reg)
+            k_mat = (vt.T * filt[np.newaxis, :]) @ (u.T @ x_t1)
+        else:
+            k_mat, _, _, _ = np.linalg.lstsq(x_t, x_t1, rcond=None)
+        return k_mat, x_t
+
+    @staticmethod
+    def _is_trivial_stationary_mode(
+        eigenvalue: complex, eigenvector: np.ndarray, x_t: np.ndarray
+    ) -> bool:
+        """
+        Determine whether ``(eigenvalue, eigenvector)`` corresponds to the
+        trivial constant stationary mode ``lambda ~= 1`` of an uncentered
+        observable basis.
+        """
+        if not np.isclose(eigenvalue, 1.0 + 0.0j, atol=1e-3):
+            return False
+        proj = x_t @ eigenvector
+        proj_mag = np.real(proj) if np.allclose(np.imag(proj), 0.0, atol=1e-6) else np.abs(proj)
+        mean_abs = float(np.abs(np.mean(proj_mag)))
+        std_val = float(np.std(proj_mag))
+        if std_val < 1e-6:
+            return True
+        if mean_abs > 1e-12 and (std_val / mean_abs) < 0.1:
+            return True
+        return False
 
     def _estimate_spectrum(
         self, trajectory: np.ndarray, lag: int
@@ -139,7 +220,7 @@ class TransferOperatorPlotter(BaseTestPlotter):
         if lag_int <= 0:
             self.raise_error(f"'lag' must be a positive integer, got {lag}.")
 
-        transfer_matrix = calculate_transfer_matrix(trajectory, lag=lag_int)
+        transfer_matrix, x_t = self._compute_transfer_matrix(trajectory, lag=lag_int)
         eigenvalues, eigenvectors = np.linalg.eig(transfer_matrix)
 
         order = np.argsort(np.abs(eigenvalues))[::-1]
@@ -147,14 +228,18 @@ class TransferOperatorPlotter(BaseTestPlotter):
         eigenvectors = eigenvectors[:, order]
 
         # When data is mean-centered, the constant stationary mode (lambda=1)
-        # has already been removed; only skip eigenvalues[0] if data is
-        # uncentered or eigenvalues[0] is genuinely a stationary mode (|lambda| ~= 1).
+        # is already projected out, so genuine slow MD modes (|lambda| > 0.99)
+        # must NEVER be dropped. When uncentered, only drop eigenvalues[0] if
+        # it genuinely corresponds to the trivial constant stationary mode.
         drop_leading = False
-        if self.skip_stationary_mode and len(eigenvalues) > 1:
-            if not self.center_data:
-                drop_leading = True
-            elif np.isclose(np.abs(eigenvalues[0]), 1.0, atol=1e-2):
-                drop_leading = True
+        if (
+            self.skip_stationary_mode
+            and not self.center_data
+            and len(eigenvalues) > 1
+        ):
+            drop_leading = self._is_trivial_stationary_mode(
+                eigenvalues[0], eigenvectors[:, 0], x_t
+            )
 
         evals_for_its = eigenvalues[1:] if drop_leading else eigenvalues
         mags = np.abs(evals_for_its)
@@ -260,11 +345,19 @@ class TransferOperatorPlotter(BaseTestPlotter):
             return
         its_per_lag = []
         for l_val in valid_lags:
-            _, _, its_l = self._estimate_spectrum(trajectory, lag=l_val)
-            its_per_lag.append(its_l)
-        its_mat = np.array(its_per_lag)
-        if its_mat.ndim != 2 or its_mat.shape[1] == 0:
+            try:
+                _, _, its_l = self._estimate_spectrum(trajectory, lag=l_val)
+            except ValueError:
+                its_l = np.empty((0,), dtype=np.float64)
+            its_per_lag.append(np.asarray(its_l, dtype=np.float64).ravel())
+
+        max_modes = max((len(arr) for arr in its_per_lag), default=0)
+        if max_modes == 0:
             return
+        its_mat = np.full((len(valid_lags), max_modes), np.nan, dtype=np.float64)
+        for row_idx, arr in enumerate(its_per_lag):
+            if arr.size > 0:
+                its_mat[row_idx, : arr.size] = arr
 
         n_show = min(int(self.n_modes), its_mat.shape[1])
         fig, ax = plt.subplots(figsize=(7, 5))

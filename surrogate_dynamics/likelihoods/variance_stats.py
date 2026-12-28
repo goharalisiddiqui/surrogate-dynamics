@@ -9,33 +9,97 @@ and
 """
 
 import os
+import warnings
 from typing import Any, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 
 
+def _mask_sample_array(
+    values: Any,
+    observed: Any = None,
+    is_pad: Any = None,
+) -> np.ndarray:
+    """
+    Convert ``values`` to float64 and replace unobserved or padded positions
+    with ``np.nan``.
+    """
+    arr = (
+        values.detach().cpu().numpy()
+        if isinstance(values, torch.Tensor)
+        else np.asarray(values)
+    )
+    arr = np.array(arr, dtype=np.float64, copy=True)
+    if observed is not None:
+        obs_arr = (
+            observed.detach().cpu().numpy()
+            if isinstance(observed, torch.Tensor)
+            else np.asarray(observed)
+        ).astype(bool)
+        if obs_arr.shape == arr.shape:
+            arr[~obs_arr] = np.nan
+    if is_pad is not None:
+        pad_arr = (
+            is_pad.detach().cpu().numpy()
+            if isinstance(is_pad, torch.Tensor)
+            else np.asarray(is_pad)
+        ).astype(bool)
+        if pad_arr.ndim == 1 and arr.ndim == 2 and pad_arr.shape[0] == arr.shape[0]:
+            arr[pad_arr, :] = np.nan
+        elif pad_arr.shape == arr.shape:
+            arr[pad_arr] = np.nan
+    return arr
+
+
 def _extract_target_array_from_dataset(dataset: Any) -> np.ndarray:
     """
     Extract a 3-D ``(N, T, D)`` or 2-D ``(N, D)`` NumPy array of target trajectories
-    from a timeseries dataset.
+    from a timeseries dataset, replacing padded or unobserved entries with ``NaN``.
 
     Parameters
     ----------
     dataset : BaseDataset
-        Dataset object exposing ``get_data()`` or ``__getitem__``.
+        Dataset object exposing ``samples``, ``get_data()``, or ``__getitem__``.
 
     Returns
     -------
     np.ndarray
         Float64 array of target values with shape ``(N, T, D)`` (preferred) or
-        ``(N, D)``.
+        ``(N, D)``, with padded/unobserved frames masked as ``np.nan``.
 
     Raises
     ------
     ValueError
         If target trajectories cannot be extracted or the dataset is empty.
     """
+    samples_attr = getattr(dataset, "samples", None)
+    if (
+        isinstance(samples_attr, list)
+        and len(samples_attr) > 0
+        and isinstance(samples_attr[0], dict)
+        and "past_target" in samples_attr[0]
+    ):
+        seqs = []
+        for s in samples_attr:
+            past = _mask_sample_array(
+                s["past_target"],
+                observed=s.get("past_observed_target"),
+                is_pad=s.get("past_is_pad"),
+            )
+            fut_raw = s.get("future_target")
+            if fut_raw is not None:
+                fut = _mask_sample_array(
+                    fut_raw,
+                    observed=s.get("future_observed_target"),
+                    is_pad=s.get("future_is_pad"),
+                )
+                seq = np.concatenate([past, fut], axis=0)
+            else:
+                seq = past
+            seqs.append(seq)
+        return np.asarray(seqs, dtype=np.float64)
+
     if hasattr(dataset, "get_data"):
         raw = dataset.get_data()
         if isinstance(raw, tuple) and len(raw) >= 1:
@@ -56,20 +120,25 @@ def _extract_target_array_from_dataset(dataset: Any) -> np.ndarray:
         if isinstance(item, (tuple, list)) and len(item) >= 1:
             item = item[0]
         if isinstance(item, dict) and "past_target" in item:
-            past = item["past_target"]
-            fut = item.get("future_target")
-            if isinstance(past, torch.Tensor):
-                past = past.detach().cpu().numpy()
-            if fut is not None:
-                if isinstance(fut, torch.Tensor):
-                    fut = fut.detach().cpu().numpy()
+            past = _mask_sample_array(
+                item["past_target"],
+                observed=item.get("past_observed_target"),
+                is_pad=item.get("past_is_pad"),
+            )
+            fut_raw = item.get("future_target")
+            if fut_raw is not None:
+                fut = _mask_sample_array(
+                    fut_raw,
+                    observed=item.get("future_observed_target"),
+                    is_pad=item.get("future_is_pad"),
+                )
                 seq = np.concatenate([past, fut], axis=0)
             else:
-                seq = np.asarray(past)
+                seq = past
             seqs.append(seq)
         elif isinstance(item, (torch.Tensor, np.ndarray)):
             arr = item.detach().cpu().numpy() if isinstance(item, torch.Tensor) else item
-            seqs.append(np.asarray(arr))
+            seqs.append(np.asarray(arr, dtype=np.float64))
         else:
             raise ValueError(
                 f"Unsupported dataset sample format for variance computation: {type(item)}"
@@ -227,36 +296,42 @@ def compute_per_dimension_variance(
         )
 
     n_windows, seq_len, n_dims = arr.shape
-    if mode_key == "diff":
-        if seq_len < 2:
-            raise ValueError(
-                f"mode='diff' requires sequences of length >= 2, got seq_len={seq_len}."
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        if mode_key == "diff":
+            if seq_len < 2:
+                raise ValueError(
+                    f"mode='diff' requires sequences of length >= 2, got seq_len={seq_len}."
+                )
+            diffs = np.diff(arr, axis=1)  # (N, T-1, D)
+            mu_var = np.nanvar(diffs.reshape(-1, n_dims), axis=0)
+            if n_windows > 1:
+                per_win_var = np.nanvar(diffs, axis=1)  # (N, D)
+                var_of_var = np.nanvar(per_win_var, axis=0)
+            else:
+                var_of_var = np.zeros(n_dims, dtype=np.float64)
+        elif mode_key == "marginal":
+            mu_var = np.nanvar(arr.reshape(-1, n_dims), axis=0)
+            if n_windows > 1:
+                per_win_var = np.nanvar(arr, axis=1)
+                var_of_var = np.nanvar(per_win_var, axis=0)
+            else:
+                var_of_var = np.zeros(n_dims, dtype=np.float64)
+        else:  # "window_mean"
+            per_win_var = np.nanvar(arr, axis=1)  # (N, D)
+            mu_var = np.nanmean(per_win_var, axis=0)
+            var_of_var = (
+                np.nanvar(per_win_var, axis=0)
+                if n_windows > 1
+                else np.zeros(n_dims, dtype=np.float64)
             )
-        diffs = np.diff(arr, axis=1)  # (N, T-1, D)
-        mu_var = np.var(diffs.reshape(-1, n_dims), axis=0)
-        if n_windows > 1:
-            per_win_var = np.var(diffs, axis=1)  # (N, D)
-            var_of_var = np.var(per_win_var, axis=0)
-        else:
-            var_of_var = np.zeros(n_dims, dtype=np.float64)
-    elif mode_key == "marginal":
-        mu_var = np.var(arr.reshape(-1, n_dims), axis=0)
-        if n_windows > 1:
-            per_win_var = np.var(arr, axis=1)
-            var_of_var = np.var(per_win_var, axis=0)
-        else:
-            var_of_var = np.zeros(n_dims, dtype=np.float64)
-    else:  # "window_mean"
-        per_win_var = np.var(arr, axis=1)  # (N, D)
-        mu_var = np.mean(per_win_var, axis=0)
-        var_of_var = (
-            np.var(per_win_var, axis=0)
-            if n_windows > 1
-            else np.zeros(n_dims, dtype=np.float64)
-        )
 
-    mu_var = np.asarray(mu_var, dtype=np.float64)
-    var_of_var = np.asarray(var_of_var, dtype=np.float64)
+    mu_var = np.nan_to_num(
+        np.asarray(mu_var, dtype=np.float64), nan=float(min_variance)
+    )
+    var_of_var = np.nan_to_num(
+        np.asarray(var_of_var, dtype=np.float64), nan=0.0
+    )
 
     if norm_range is not None:
         r = np.asarray(norm_range, dtype=np.float64).reshape(-1)

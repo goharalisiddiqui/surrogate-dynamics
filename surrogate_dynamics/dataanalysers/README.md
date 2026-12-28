@@ -14,15 +14,15 @@ Data analysers inspect and visualize prepared time-series datasets during DataMo
 
 ## Configuration Usage
 
-Data analysers are configured as a list under `datamodule_args.data_analysers` in a `prepare` YAML configuration. Each entry specifies `type` and `args`:
+Data analysers are configured as a list under `datamodule_args.data_analysers` in a `prepare` YAML configuration. Each entry specifies `analyser_type` and `analyser_args`:
 
 ```yaml
 datamodule_type: HETEROGENEOUS_ATOMISTIC_TRAJECTORY
 datamodule_args:
     # ... datamodule settings ...
     data_analysers:
-        - type: TIMESERIES
-          args:
+        - analyser_type: TIMESERIES
+          analyser_args:
               # Standard time-series plots
               n_samples: 5
               max_features: 8
