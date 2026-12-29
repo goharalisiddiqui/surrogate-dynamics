@@ -1,0 +1,134 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "surrogate_dynamics"
+version = "0.1.0"
+description = "A machine learning framework for creating surrogate models that predict dynamics of molecular systems"
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+license = {text = "MIT"}
+authors = [
+    {name = "Gohar Ali Siddiqui", email = "goharalisiddiqui@gmail.com"},
+]
+keywords = ["machine learning", "molecular dynamics", "time-series", "deep learning", "pytorch"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Scientific/Engineering :: Chemistry",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+
+dependencies = [
+    "collective-encoder @ git+https://github.com/goharalisiddiqui/collective-encoder.git@v0.1.1",
+    "gslibs @ git+https://github.com/goharalisiddiqui/gslibs.git@main",
+    "torch>=2.5.0,<2.16.0",
+    "pytorch-lightning>=2.5.0,<3.0.0",
+    "torch-geometric>=2.6.0,<3.0.0",
+    "numpy>=2.2.0,<3.0.0",
+    "scipy>=1.15.0,<2.0.0",
+    "pandas>=2.3.0,<3.0.0",
+    "scikit-learn>=1.6.0,<2.0.0",
+    "matplotlib>=3.10.0,<4.0.0",
+    "ase>=3.25.0,<4.0.0",
+    "MDAnalysis>=2.9.0,<3.0.0",
+    "pyyaml>=6.0.0,<7.0.0",
+    "tqdm>=4.67.0,<5.0.0",
+    "darts==0.48.1",
+    "datasets~=5.1.0",
+    "huggingface_hub>=0.23.0",
+    "einops==0.7.*",
+    "jaxtyping~=0.2.24",
+    "safetensors",
+]
+
+[project.optional-dependencies]
+openmm = [
+    "openmm",
+]
+umap = [
+    "umap-learn",
+]
+dev = [
+    "pytest>=6.0.0",
+    "pytest-cov>=3.0.0",
+    "pytest-timeout>=2.3.0",
+    "pytest-xdist>=3.6.0",
+    "hypothesis>=6.100.0",
+    "black>=22.0.0",
+    "ruff>=0.6.0",
+    "isort>=5.10.0",
+    "mypy>=1.0.0",
+    "pre-commit",
+]
+all = ["surrogate-dynamics[dev,openmm,umap]"]
+
+[project.scripts]
+surrogate-dynamics = "surrogate_dynamics.cli:main"
+surrogate-dynamics-train = "surrogate_dynamics.cli:main_train"
+surrogate-dynamics-prepare = "surrogate_dynamics.cli:main_prepare_dmod"
+surrogate-dynamics-test = "surrogate_dynamics.cli:main_test"
+surrogate-dynamics-predict = "surrogate_dynamics.cli:main_predict"
+
+[project.urls]
+Homepage = "https://github.com/goharalisiddiqui/surrogate-dynamics"
+Repository = "https://github.com/goharalisiddiqui/surrogate-dynamics.git"
+Documentation = "https://github.com/goharalisiddiqui/surrogate-dynamics"
+"Bug Tracker" = "https://github.com/goharalisiddiqui/surrogate-dynamics/issues"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["surrogate_dynamics*", "surrogate_dynamics.configs"]
+
+[tool.setuptools.package-data]
+surrogate_dynamics = ["configs/**/*"]
+
+[tool.black]
+line-length = 88
+target-version = ["py312"]
+include = '\.pyi?$'
+
+[tool.isort]
+profile = "black"
+multi_line_output = 3
+
+[tool.ruff]
+line-length = 88
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"surrogate_dynamics/propagators/moirai2/moirai2.py" = ["F722", "F821"]
+"surrogate_dynamics/propagators/moirai2/utils.py" = ["F722", "F821"]
+"surrogate_dynamics/propagators/moirai2/modules/*.py" = ["F722", "F821"]
+"surrogate_dynamics/propagators/ttm/configuration_tinytimemixer.py" = ["E402", "F401"]
+"surrogate_dynamics/propagators/ttm/modeling_tinytimemixer.py" = ["E402", "F401", "F841"]
+
+[tool.mypy]
+python_version = "3.12"
+explicit_package_bases = true
+warn_return_any = true
+warn_unused_configs = true
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+python_files = "test_*.py"
+python_functions = "test_*"
+timeout = 120
+markers = [
+    "contract: interface contract conformance tests for all registered plugins",
+    "unit: fast, isolated unit tests",
+    "integration: multi-component integration tests",
+    "slow: tests that require external datasets or longer runtime",
+]

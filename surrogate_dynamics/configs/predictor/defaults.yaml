@@ -1,0 +1,23 @@
+debug: False
+outfolder: run
+overwrite: False
+nexp: 1
+output_to_file: False
+
+load_model: null
+
+model_type: null
+model_args: {}
+network_type: null
+network_args: {}
+
+predict_steps: 1000
+include_warmup: False
+nogpu: False
+precision: null
+
+likelihood: null
+likelihood_args: null
+inference_settings: {}
+
+test_plotters: null

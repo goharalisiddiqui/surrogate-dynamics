@@ -1,0 +1,9 @@
+# Debug configuration for surrogate-dynamics predictor
+# These values override the main config when --debug is set
+
+nexp: 0
+outfolder: "debug_predictor"
+overwrite: true
+output_to_file: false
+
+predict_steps: 100
