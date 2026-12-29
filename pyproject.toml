@@ -27,7 +27,7 @@ classifiers = [
 
 dependencies = [
     "collective-encoder @ git+https://github.com/goharalisiddiqui/collective-encoder.git@dev",
-    "gslibs @ git+https://github.com/goharalisiddiqui/gslibs.git",
+    "gslibs @ git+https://github.com/goharalisiddiqui/gslibs.git@main",
     "torch>=2.1.0",
     "pytorch-lightning>=2.0.0",
     "torch-geometric>=2.4.0",
