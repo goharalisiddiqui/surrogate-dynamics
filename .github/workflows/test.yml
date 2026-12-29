@@ -4,15 +4,23 @@ on:
   push:
     branches:
       - main
+      - dev
   pull_request:
     branches:
       - main
+      - dev
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
     runs-on: ubuntu-latest
     env:
       MPLBACKEND: Agg
+      PIP_EXTRA_INDEX_URL: https://download.pytorch.org/whl/cpu
 
     steps:
       - uses: actions/checkout@v4
@@ -27,19 +35,17 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install "torch>=2.5.0,<3.0.0" --index-url https://download.pytorch.org/whl/cpu
-          pip install --no-cache-dir "git+https://github.com/goharalisiddiqui/gslibs.git@main"
-          pip install --no-cache-dir "git+https://github.com/goharalisiddiqui/collective-encoder.git@dev"
-          pip install -e ".[dev]"
+          pip install --no-cache-dir -e ".[dev]"
 
       - name: Lint & type-check repository
         run: |
           ruff check surrogate_dynamics tests
-          mypy --follow-imports=silent surrogate_dynamics/predictor.py surrogate_dynamics/topology_utils.py surrogate_dynamics/finetuning/lora.py surrogate_dynamics/cli.py surrogate_dynamics/utils.py surrogate_dynamics/trainer.py surrogate_dynamics/tester.py surrogate_dynamics/prepare_dmod.py surrogate_dynamics/likelihoods/resolver.py surrogate_dynamics/likelihoods/variance_stats.py surrogate_dynamics/likelihoods/modified_gaussian.py surrogate_dynamics/likelihoods/modified_quantile.py surrogate_dynamics/propagators/ttm/revisions.py
+          mypy --no-implicit-reexport --follow-imports=silent surrogate_dynamics/predictor.py surrogate_dynamics/topology_utils.py surrogate_dynamics/finetuning/lora.py surrogate_dynamics/cli.py surrogate_dynamics/utils.py surrogate_dynamics/trainer.py surrogate_dynamics/tester.py surrogate_dynamics/prepare_dmod.py surrogate_dynamics/likelihoods/resolver.py surrogate_dynamics/likelihoods/variance_stats.py surrogate_dynamics/likelihoods/modified_gaussian.py surrogate_dynamics/likelihoods/modified_quantile.py surrogate_dynamics/propagators/ttm/revisions.py
 
       - name: Run interface contract tests
         run: |
           pytest -m contract -n auto --timeout=120 --no-cov tests/contracts
 
-      - name: Run full test suite
+      - name: Run unit & integration test suite
         run: |
-          pytest -n auto --timeout=120 --no-cov tests/
+          pytest -n auto --timeout=120 --no-cov --ignore=tests/contracts tests/

@@ -194,7 +194,10 @@ def load_embedding_layer(
             use_get_latent = True
         else:
             try:
-                model = torch.jit.load(path_str, map_location="cpu")
+                jit_load: Any = getattr(torch.jit, "load", None)
+                if jit_load is None:
+                    raise AttributeError("torch.jit.load is unavailable")
+                model = jit_load(path_str, map_location="cpu")
             except Exception:
                 loaded = torch.load(
                     path_str, map_location="cpu", weights_only=False
