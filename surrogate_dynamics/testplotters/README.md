@@ -12,7 +12,7 @@ Test plotters evaluate trained or zero-shot time-series propagators during `surr
 | `MSM` | `MSMPlotter` | [`msm.py`](msm.py) | `TimeseriesSimplePlotter` | Estimates 2-D Free Energy Surfaces (FES) via Gaussian KDE, locates local minima via multi-start BFGS, matches reference minima via Hungarian assignment, and builds Markov State Model transition & MFPT matrices. |
 | `TRANSFER_OPERATOR`, `IMPLIED_TIMESCALES` | `TransferOperatorPlotter` | [`transfer_operator.py`](transfer_operator.py) | `collective_encoder.testplotters.base.BaseTestPlotter` | Estimates the linear Koopman/transfer operator $K(\tau) = C_0^{-1} C_\tau$ directly in latent space, plotting the complex eigenvalue spectrum and implied relaxation timescales $t_i = -\tau / \ln|\lambda_i|$. |
 | `INTERNAL_ENERGY`, `MD_ENERGY` | `InternalEnergyPlotter` | [`md_energy.py`](md_energy.py) | `TimeseriesSimplePlotter` | Parameterizes solute topology with OpenMM ForceFields (`amber03`, `charmm36`, `amber14`, etc.) and computes harmonic bond, harmonic angle, and periodic torsion internal energies from decoded `BGE`/`BGE_V2` coordinates. |
-| `GEOMETRY_DISTRIBUTION`, `DISTRIBUTION_COMPARISON` | `GeometryDistributionPlotter` | [`geometry_distribution.py`](geometry_distribution.py) | `TimeseriesSimplePlotter` | Evaluates long autoregressive rollouts by comparing decoded bond, angle, and dihedral marginal distributions against reference MD frames (pooled + per-element Wasserstein-1, circular W1, JSD, JS-similarity, KS, temporal drift, automorphism alignment, and one-view dashboard). |
+| `GEOMETRY_DISTRIBUTION`, `DISTRIBUTION_COMPARISON` | `GeometryDistributionPlotter` | [`geometry_distribution.py`](geometry_distribution.py) | `TimeseriesSimplePlotter` | Evaluates long autoregressive rollouts by comparing decoded bond, angle, and dihedral marginal distributions against reference MD frames (pooled + per-element Wasserstein-1, circular W1, JSD, JS-similarity, KS for bonds/angles & circular Kuiper for dihedrals, temporal drift, automorphism alignment, multi-species stratification, and one-view dashboard). |
 
 ---
 
@@ -110,7 +110,7 @@ Automatically extracts `embedding_model` from `datamodule` if not explicitly pas
 
 Defined in [`msm.py`](msm.py). Inherits from `TimeseriesSimplePlotter`.
 
-Evaluates 2-D conformational landscapes (e.g., Ramachandran $(\Phi, \Psi)$): fits a 2-D Gaussian KDE, plots the Free Energy Surface $F(x, y) = -k_B T \ln P(x, y)$, runs multi-start BFGS to discover local minima, optionally matches them to `reference_minima` using the Hungarian algorithm (`minima_recall`, `minima_mean_dist`), and computes transition counts, transition probability matrix, and Mean First Passage Time (MFPT) matrix.
+Evaluates 2-D conformational landscapes (e.g., Ramachandran $(\Phi, \Psi)$): fits a 2-D Gaussian KDE (`rtol=1e-4`), plots the Free Energy Surface $F(x, y) = -k_B T \ln P(x, y)$, seeds multi-start BFGS from discrete grid local minima with positive-curvature and density verification to discover metastable basins, optionally matches them to `reference_minima` using the Hungarian algorithm (`minima_recall`, `minima_mean_dist`, sorting matched states in canonical reference order while retaining all remaining discovered basins), and computes transition counts, reversible or directed transition probability matrix, and Mean First Passage Time (MFPT) matrix while preserving 3-D `(N, T, ...)` sequence boundaries.
 
 ### `MSMPlotter`-Specific Optional Arguments
 
@@ -121,14 +121,15 @@ Evaluates 2-D conformational landscapes (e.g., Ramachandran $(\Phi, \Psi)$): fit
 | `msm_plots` | `list[dict] \| None` | `None` | List of coordinate pairs `[{"name": "...", "x": "...", "y": "..."}]` to run FES + MSM analysis on multiple pairs (e.g., predicted vs. true). Falls back to `(x, y)`, `plots_2dscatter_cb`, or the first two keys of `vals`. |
 | `periodic` | `bool` | `True` | Treat `(x, y)` as periodic angles in $[-\pi, \pi]$ for KDE grid bounds, BFGS wrapping, minima clustering, and Hungarian distances. |
 | `kbt` | `float` | `0.415` | Thermal energy $k_B T$ (in kJ/mol) scaling the Free Energy Surface. |
-| `kde_sigma` | `float` | `0.2` | Bandwidth for `sklearn.neighbors.KernelDensity(kernel="gaussian")`. |
+| `kde_sigma` | `float` | `0.2` | Bandwidth for `sklearn.neighbors.KernelDensity(kernel="gaussian", rtol=1e-4)`. |
 | `kde_bin_x` | `int` | `200` | Number of evaluation grid points along X. |
 | `kde_bin_y` | `int` | `200` | Number of evaluation grid points along Y. |
-| `n_BFGS_runs` | `int` | `100` | Number of random-restart BFGS optimizations to discover local FES minima. |
+| `n_BFGS_runs` | `int` | `100` | Number of BFGS optimizations (seeded from FES grid local minima first, then random restarts) to discover local FES minima. |
 | `minima_tolerance` | `float` | `0.1` | Distance threshold (radians if periodic) for clustering discovered minima and counting reference matches. |
 | `lag` | `int` | `1` | Lag time (in trajectory steps) for transition matrix and MFPT estimation. |
-| `reference_minima` | `str \| list \| ndarray \| None` | `"ALA2"` | Reference minima positions: `"ALA2"` (built-in 12 Alanine Dipeptide minima), a custom `(M, 2)` coordinate array/list, or `None` to disable reference matching. |
+| `reference_minima` | `str \| list \| ndarray \| None` | `None` | Reference minima positions: `"ALA2"` (built-in 12 Alanine Dipeptide minima), a custom `(M, 2)` coordinate array/list, or `None` (default) to disable reference matching. |
 | `n_minima_compare` | `int` | `3` | Number of leading reference minima compared against discovered minima for recall metrics (denominator is always `min(n_minima_compare, len(reference_minima))`). |
+| `reversible` | `bool` | `True` | Symmetrize the transition count matrix as `0.5 * (C + C.T)` to enforce detailed balance for equilibrium transition probabilities and MFPTs; set `False` to use directed transition counts `C`. |
 | `random_seed` | `int \| None` | `None` | Optional seed for the RNG used in multi-start BFGS initial guesses (`np.random.default_rng(random_seed)`). |
 
 ---
@@ -137,7 +138,7 @@ Evaluates 2-D conformational landscapes (e.g., Ramachandran $(\Phi, \Psi)$): fit
 
 Defined in [`transfer_operator.py`](transfer_operator.py). Inherits directly from `BaseTestPlotter` (no decoder required).
 
-Estimates the linear transfer (Koopman) matrix $K(\tau) = C_0^{-1} C_\tau$ on accumulated latent predictions (falling back to `latent`), saves `eigenvalues`, `eigenvectors`, and `implied_timescales`, records scalar metrics `its_mode_1..n_modes` and `spectral_gap`, and plots the complex unit-circle spectrum, implied timescales bar chart, and optional ITS-vs-lag convergence curves.
+Estimates the linear transfer (Koopman) matrix $K(\tau) = C_0^{-1} C_\tau$ (or reversible TICA-like symmetrized operator when `reversible: True`) on accumulated latent predictions (preserving 3-D `(N, T, D)` chunk boundaries and falling back to `latent`), saves `eigenvalues`, `eigenvectors`, and `implied_timescales`, records scalar metrics `its_mode_1..n_modes` and `spectral_gap` (deduplicating complex conjugate pairs and flagging negative real eigenvalues $\lambda < 0$ and unstable modes $|\lambda| > 1$ as `NaN`), and plots the complex unit-circle spectrum, implied timescales bar chart, and optional ITS-vs-lag convergence curves.
 
 ### `TransferOperatorPlotter`-Specific Optional Arguments
 
@@ -147,8 +148,9 @@ Estimates the linear transfer (Koopman) matrix $K(\tau) = C_0^{-1} C_\tau$ on ac
 | `lags` | `list[int] \| None` | `None` | Optional list of lag times to plot implied timescale convergence (`implied_timescales_vs_lag.png`). |
 | `n_modes` | `int` | `5` | Maximum number of slowest relaxation modes displayed and logged as metrics. |
 | `center_data` | `bool` | `False` | Mean-center the trajectory across time before estimating the transfer operator (preserving NaN lag spacing). |
-| `skip_stationary_mode` | `bool` | `True` | Exclude the trivial constant stationary eigenvalue $\lambda_0 \approx 1$ when computing implied timescales $t_i = -\tau / \ln|\lambda_i|$ on uncentered trajectories. When `center_data: True`, the constant mode is already removed by mean-centering, so genuine slow modes ($|\lambda_i| > 0.99$) are preserved. Unstable modes ($|\lambda_i| > 1$) are flagged as `NaN` with a warning. |
-| `regularization` | `float` | `0.0` | Optional Tikhonov / SVD ridge regularization strength $\alpha \ge 0$ applied when solving for the transfer matrix $K(\tau)$ via SVD least squares. |
+| `skip_stationary_mode` | `bool` | `True` | Exclude the trivial constant stationary eigenvalue $\lambda_0 \approx 1$ when computing implied timescales $t_i = -\tau / \ln|\lambda_i|$ on uncentered trajectories. When `center_data: True`, the constant mode is already removed by mean-centering, so genuine slow modes ($|\lambda_i| > 0.99$) are preserved. Unstable modes ($|\lambda_i| > 1$) and negative real eigenvalues ($\lambda_i < 0$) are flagged as `NaN` with a warning. |
+| `regularization` | `float` | `0.0` | Optional Tikhonov / SVD ridge regularization strength $\alpha \ge 0$ scaled to normalized covariance $C_0$ (i.e., $N \alpha$ in unnormalized SVD form). |
+| `reversible` | `bool` | `False` | When `True`, computes the TICA-like symmetrized transfer operator using $C_0^{\mathrm{sym}} = \frac{1}{2}(X_t^T X_t + X_{t+\tau}^T X_{t+\tau})/N$ and $C_\tau^{\mathrm{sym}} = \frac{1}{2}(C_\tau + C_\tau^T)$, yielding strictly real eigenvalues. |
 
 ---
 
@@ -177,7 +179,7 @@ Parameterizes the solute with OpenMM `ForceField` (lazy-imported via optional ex
 
 Defined in [`geometry_distribution.py`](geometry_distribution.py). Inherits from `TimeseriesSimplePlotter`.
 
-Primary evaluator for long-rollout molecular trajectories: decodes the rollout into `bonds`, `angles`, and `dihedrals`, compares marginal distributions against reference MD trajectories, computes pooled and per-element Wasserstein-1 (and exact branch-cut-invariant circular Wasserstein-1 for dihedrals), Jensen-Shannon divergence (JSD) & JS similarity ($1 - \sqrt{\mathrm{JSD}/\ln 2}$), KS statistic/similarity, temporal rollout drift across `n_drift_windows` segments, optional global graph-automorphism alignment, per-element overlays, and a one-view summary dashboard.
+Primary evaluator for long-rollout molecular trajectories: decodes the rollout into `bonds`, `angles`, and `dihedrals`, compares marginal distributions against reference MD trajectories, computes pooled and per-element Wasserstein-1 (and exact branch-cut-invariant circular Wasserstein-1 for dihedrals), Jensen-Shannon divergence (JSD) & JS similarity ($1 - \sqrt{\mathrm{JSD}/\ln 2}$), KS statistic/similarity for bonds/angles and rotation-invariant circular Kuiper statistic/similarity for dihedrals, temporal rollout drift across `n_drift_windows` segments, optional global graph-automorphism alignment (stratified per species when multiple species are present), per-element overlays, and a one-view summary dashboard.
 
 ### `GeometryDistributionPlotter`-Specific Optional Arguments
 
@@ -209,7 +211,7 @@ Available on all test plotters above (`SimplePlotter` adds no extra keys beyond 
 | `pred_selection` | `dict \| None` | `None` | `BaseTestPlotter` | Selection mapping applied to accumulated `pred` (decoded first in `TimeseriesSimplePlotter` subclasses). |
 | `meta_selection` | `dict \| None` | `None` | `BaseTestPlotter` | Selection mapping applied to accumulated `meta` dictionary (e.g., `future_target`). |
 | `transformed_values` | `dict \| None` | `None` | `BasePlotter` | Derived variables (such as `cos_sin_to_angle` or arithmetic expressions) computed from `self.vals` prior to plotting. |
-| `plots_2dscatter_cb` | `list[dict]` | `[]` | `BasePlotter` | 2-D scatter plot specs (`x`, `y`, optional colorbar `cb`, `name`, etc.). |
+| `plots_2dscatter_cb` | `list[dict]` | `[]` | `BasePlotter` | 2-D scatter plot specs (`x`, `y`, optional colorbar `color`, `name`, etc.). |
 | `correlations` | `list[dict]` | `[]` | `BasePlotter` | Correlation matrix specs (`x`, `y`, `name`). |
 | `logger` | `Logger \| None` | `None` | `BasePlotter` | Optional logger object injected by the runner for saving plots and metrics. |
 

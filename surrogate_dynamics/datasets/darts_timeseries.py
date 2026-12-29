@@ -144,29 +144,6 @@ class DartsTimeseriesDataset(Dataset, BaseDataset):
         self.labels: List[torch.Tensor] = self._normalize_labels(labels, n_samples)
         self._validate_static_covariates(n_samples)
 
-        # Build Darts TimeSeries instances and extract target/covariate TimeSeries
-        self.timeseries_list: List[TimeSeries] = []
-        self._target_ts_list: List[TimeSeries] = []
-        self._future_cov_ts_list: List[Optional[TimeSeries]] = []
-        self._past_cov_ts_list: List[Optional[TimeSeries]] = []
-        self._sample_time_meta: List[Tuple[bool, Any, Any]] = []
-
-        for idx, item in enumerate(raw_series_list):
-            base_ts = (
-                item.copy()
-                if isinstance(item, TimeSeries)
-                else self._create_darts_timeseries(item, sample_idx=idx)
-            )
-            target_ts, fut_cov_ts, past_cov_ts = self._apply_darts_operations(base_ts)
-            self.timeseries_list.append(base_ts)
-            self._target_ts_list.append(target_ts)
-            self._future_cov_ts_list.append(fut_cov_ts)
-            self._past_cov_ts_list.append(past_cov_ts)
-            has_dt = bool(target_ts.has_datetime_index)
-            start_t = target_ts.start_time() if len(target_ts) > 0 else None
-            freq_t = target_ts.freq_str if has_dt else None
-            self._sample_time_meta.append((has_dt, start_t, freq_t))
-
         if self.context_length < 0 or self.prediction_length < 0:
             self.raise_error(
                 f"context_length ({self.context_length}) and prediction_length "
@@ -191,6 +168,39 @@ class DartsTimeseriesDataset(Dataset, BaseDataset):
                 f"({self.context_length} + {self.prediction_length} * {n_seq} = "
                 f"{self.total_window_length})."
             )
+
+        # Build Darts TimeSeries instances and extract target/covariate TimeSeries
+        self.timeseries_list: List[TimeSeries] = []
+        self._target_ts_list: List[TimeSeries] = []
+        self._future_cov_ts_list: List[Optional[TimeSeries]] = []
+        self._past_cov_ts_list: List[Optional[TimeSeries]] = []
+        self._sample_time_meta: List[Tuple[bool, Any, Any]] = []
+
+        for idx, item in enumerate(raw_series_list):
+            base_ts = (
+                item.copy()
+                if isinstance(item, TimeSeries)
+                else self._create_darts_timeseries(item, sample_idx=idx)
+            )
+            target_ts, fut_cov_ts, past_cov_ts = self._apply_darts_operations(base_ts)
+            self.timeseries_list.append(base_ts)
+            self._target_ts_list.append(target_ts)
+            self._future_cov_ts_list.append(fut_cov_ts)
+            self._past_cov_ts_list.append(past_cov_ts)
+            has_dt = bool(target_ts.has_datetime_index)
+            if len(target_ts) > 0:
+                if (
+                    self.future_window_length == 0
+                    and len(target_ts) > self.context_length
+                ):
+                    start_offset = len(target_ts) - self.context_length
+                    start_t = target_ts.time_index[start_offset]
+                else:
+                    start_t = target_ts.start_time()
+            else:
+                start_t = None
+            freq_t = target_ts.freq_str if has_dt else None
+            self._sample_time_meta.append((has_dt, start_t, freq_t))
 
         self._target_columns: List[str] = (
             list(self._target_ts_list[0].columns)

@@ -1,18 +1,21 @@
 import warnings
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
-from collective_encoder.common.config_check import validate_required_fields
 from darts.utils.likelihood_models import QuantileRegression
 
-from surrogate_dynamics.likelihoods.modified_gaussian import _load_npy_cached
+from surrogate_dynamics.likelihoods.modified_gaussian import (
+    _load_npy_cached,
+    _require_fields,
+)
 
 
 def _sample_quantiles(
     quantiles: List[float],
     model_output: torch.Tensor,
     probs: Optional[torch.Tensor] = None,
+    generator: Optional[torch.Generator] = None,
 ) -> torch.Tensor:
     """
     Inverse CDF linear interpolation sampling over predicted quantiles.
@@ -26,6 +29,8 @@ def _sample_quantiles(
         ``(batch_size, n_timesteps, n_components, n_quantiles)``.
     probs : torch.Tensor, optional
         Sampling probabilities in ``[0, 1]``. If ``None``, drawn uniformly at random.
+    generator : torch.Generator, optional
+        Optional PyTorch random generator used when sampling ``probs``.
 
     Returns
     -------
@@ -47,6 +52,7 @@ def _sample_quantiles(
             ),
             device=device,
             dtype=model_output.dtype,
+            generator=generator,
         )
     probas = probs.unsqueeze(-2)
     p = torch.tile(probas, (1, 1, 1, n_quantiles, 1)).transpose(4, 3)
@@ -112,14 +118,14 @@ def fixed_variance(
     ValueError
         If ``"variance"`` is missing or negative.
     """
-    validate_required_fields(args or {}, ["variance"])
-    variance = float(args["variance"])
+    valid_args = _require_fields(args, ["variance"], "fixed_variance")
+    variance = float(valid_args["variance"])
     if variance < 0.0:
         raise ValueError(f"'variance' must be non-negative, got {variance}")
     std = torch.as_tensor(
         variance, device=model_output.device, dtype=model_output.dtype
     ).sqrt()
-    if args.get("use_median", False):
+    if valid_args.get("use_median", False):
         med_idx = quantiles.index(0.5) if 0.5 in quantiles else len(quantiles) // 2
         base = model_output[..., med_idx]
     else:
@@ -153,10 +159,10 @@ def scaled_variance(
     Raises
     ------
     ValueError
-        If ``scale_factor`` is negative.
+        If ``scale_factor`` is missing or negative.
     """
-    validate_required_fields(args or {}, ["scale_factor"])
-    scale_factor = float(args["scale_factor"])
+    valid_args = _require_fields(args, ["scale_factor"], "scaled_variance")
+    scale_factor = float(valid_args["scale_factor"])
     if scale_factor < 0.0:
         raise ValueError(f"'scale_factor' must be non-negative, got {scale_factor}")
     med_idx = quantiles.index(0.5) if 0.5 in quantiles else len(quantiles) // 2
@@ -195,12 +201,14 @@ def variance_by_dimension_mean(
     Raises
     ------
     ValueError
-        If the file is missing, ``scale_factor`` is negative, or its length
-        does not match ``model_output.shape[2]``.
+        If ``"mu_data_file"`` is missing, the file is missing, ``scale_factor``
+        is negative, or its length does not match ``model_output.shape[2]``.
     """
-    validate_required_fields(args or {}, ["mu_data_file"])
-    mu_data_file = args["mu_data_file"]
-    scale_factor = float(args.get("scale_factor", 1.0))
+    valid_args = _require_fields(
+        args, ["mu_data_file"], "variance_by_dimension_mean"
+    )
+    mu_data_file = valid_args["mu_data_file"]
+    scale_factor = float(valid_args.get("scale_factor", 1.0))
     if scale_factor < 0.0:
         raise ValueError(f"'scale_factor' must be non-negative, got {scale_factor}")
     mu_data = _load_npy_cached(mu_data_file, label="Mu data")
@@ -208,7 +216,7 @@ def variance_by_dimension_mean(
         raise ValueError(
             f"Mu data shape {mu_data.shape} does not match model components {model_output.shape[2]}"
         )
-    if args.get("use_median", False):
+    if valid_args.get("use_median", False):
         med_idx = quantiles.index(0.5) if 0.5 in quantiles else len(quantiles) // 2
         base = model_output[..., med_idx]
     else:
@@ -228,6 +236,8 @@ def variance_by_dimension_sample(
     quantiles: List[float],
     model_output: torch.Tensor,
     args: Optional[Dict[str, Any]],
+    rng: Optional[np.random.Generator] = None,
+    torch_rng: Optional[torch.Generator] = None,
 ) -> torch.Tensor:
     """
     Add dimension-wise Gaussian noise parameterized by ``mu_data_file`` (mean
@@ -242,7 +252,14 @@ def variance_by_dimension_sample(
         ``(batch_size, n_timesteps, n_components, n_quantiles)``.
     args : dict, optional
         Noise configuration containing ``"mu_data_file"``, ``"var_data_file"``,
-        optional ``"scale_factor"`` (default ``1.0``), and optional ``"use_median"``.
+        optional ``"scale_factor"`` (default ``1.0``), ``"use_median"``, and
+        optional ``"seed"``.
+    rng : np.random.Generator, optional
+        Optional persistent NumPy random generator for drawing per-dimension
+        variances across rollout steps.
+    torch_rng : torch.Generator, optional
+        Optional persistent PyTorch random generator for quantile and Gaussian
+        sampling.
 
     Returns
     -------
@@ -252,13 +269,15 @@ def variance_by_dimension_sample(
     Raises
     ------
     ValueError
-        If either file is missing, ``scale_factor`` is negative, or shapes do
-        not match ``model_output.shape[2]``.
+        If required keys or files are missing, ``scale_factor`` is negative, or
+        shapes do not match ``model_output.shape[2]``.
     """
-    validate_required_fields(args or {}, ["mu_data_file", "var_data_file"])
-    mu_data_file = args["mu_data_file"]
-    var_data_file = args["var_data_file"]
-    scale_factor = float(args.get("scale_factor", 1.0))
+    valid_args = _require_fields(
+        args, ["mu_data_file", "var_data_file"], "variance_by_dimension_sample"
+    )
+    mu_data_file = valid_args["mu_data_file"]
+    var_data_file = valid_args["var_data_file"]
+    scale_factor = float(valid_args.get("scale_factor", 1.0))
     if scale_factor < 0.0:
         raise ValueError(f"'scale_factor' must be non-negative, got {scale_factor}")
     mu_data = _load_npy_cached(mu_data_file, label="Mu data")
@@ -271,28 +290,34 @@ def variance_by_dimension_sample(
         raise ValueError(
             f"Mu data shape {mu_data.shape} does not match model components {model_output.shape[2]}"
         )
-    if args.get("use_median", False):
+    if valid_args.get("use_median", False):
         med_idx = quantiles.index(0.5) if 0.5 in quantiles else len(quantiles) // 2
         base = model_output[..., med_idx]
     else:
-        base = _sample_quantiles(quantiles, model_output)
+        base = _sample_quantiles(quantiles, model_output, generator=torch_rng)
     if scale_factor == 0.0:
         return base
     # var_data stores the variance of the per-dimension variance (var_of_var);
     # normal sampling expects standard deviation (scale = sqrt(var_of_var)).
     std_of_var = np.sqrt(np.clip(var_data, 0.0, None))
-    seed = args.get("seed")
-    if seed is not None:
-        rng = np.random.default_rng(int(seed))
+    if rng is not None:
         sampled_var = rng.normal(mu_data, std_of_var)
     else:
-        sampled_var = np.random.normal(mu_data, std_of_var)
+        seed = valid_args.get("seed")
+        if seed is not None:
+            sampled_var = np.random.default_rng(int(seed)).normal(
+                mu_data, std_of_var
+            )
+        else:
+            sampled_var = np.random.normal(mu_data, std_of_var)
     var = np.clip(sampled_var * scale_factor, a_min=0.0, a_max=None)
     sig = torch.sqrt(
         torch.from_numpy(np.asarray(var, dtype=np.float64)).to(
             device=model_output.device, dtype=model_output.dtype
         )
     )
+    if torch_rng is not None:
+        return torch.normal(base, sig.expand_as(base), generator=torch_rng)
     return torch.normal(base, sig.expand_as(base))
 
 
@@ -351,6 +376,48 @@ class ModifiedQuantileRegression(QuantileRegression):
         self.noise_args = (
             noise_cfg.get("args", {}) if isinstance(noise_cfg, dict) else {}
         )
+        self._rng_seed: Optional[int] = None
+        self._np_rng: Optional[np.random.Generator] = None
+        self._torch_rngs: Dict[str, torch.Generator] = {}
+        raw_seed = (
+            self.noise_args.get("seed")
+            if isinstance(self.noise_args, dict)
+            else None
+        )
+        if raw_seed is not None:
+            self._init_rng(int(raw_seed))
+
+    def _init_rng(self, seed: int) -> None:
+        """Initialize persistent NumPy and PyTorch RNG state from ``seed``."""
+        self._rng_seed = int(seed)
+        self._np_rng = np.random.default_rng(self._rng_seed)
+        self._torch_rngs = {}
+
+    def _get_rngs(
+        self,
+        noise_args: Optional[Dict[str, Any]],
+        device: torch.device,
+    ) -> Tuple[Optional[np.random.Generator], Optional[torch.Generator]]:
+        """
+        Return persistent ``(np_rng, torch_rng)`` generators when ``seed`` is
+        configured in ``noise_args``, initializing once per seed so consecutive
+        rollout calls draw distinct yet reproducible samples.
+        """
+        raw_seed = (
+            noise_args.get("seed") if isinstance(noise_args, dict) else None
+        )
+        if raw_seed is None:
+            return None, None
+        seed_int = int(raw_seed)
+        if self._np_rng is None or self._rng_seed != seed_int:
+            self._init_rng(seed_int)
+        dev_key = str(device)
+        torch_rng = self._torch_rngs.get(dev_key)
+        if torch_rng is None:
+            torch_rng = torch.Generator(device=device)
+            torch_rng.manual_seed(seed_int)
+            self._torch_rngs[dev_key] = torch_rng
+        return self._np_rng, torch_rng
 
     def compute_loss(
         self,
@@ -379,7 +446,7 @@ class ModifiedQuantileRegression(QuantileRegression):
         dim_q = 3
         device = model_output.device
 
-        if self.first:
+        if getattr(self, "first", False):
             if not (
                 len(model_output.shape) == 4
                 and len(target.shape) == 3
@@ -446,6 +513,17 @@ class ModifiedQuantileRegression(QuantileRegression):
             raise ValueError(
                 f"Unknown noise_type '{effective_noise_type}' for ModifiedQuantile. "
                 f"Available: {list(_REGISTRY.keys())}"
+            )
+        if effective_noise_type == "variance_by_dimension_sample":
+            np_rng, torch_rng = self._get_rngs(
+                effective_noise_args, model_output.device
+            )
+            return variance_by_dimension_sample(
+                self.quantiles,
+                model_output,
+                effective_noise_args,
+                rng=np_rng,
+                torch_rng=torch_rng,
             )
         return _REGISTRY[effective_noise_type](
             self.quantiles, model_output, effective_noise_args

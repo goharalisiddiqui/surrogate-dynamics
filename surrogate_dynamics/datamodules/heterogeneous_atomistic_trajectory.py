@@ -90,20 +90,27 @@ class HeterogeneousAtomisticTrajectoryDataModule(
             for p in raw_processors
         ]
 
+        cg_window = self._detect_cg_window(processors)
+        required_raw_chunk_len = int(self.sequence_length) * cg_window
+
         injected = False
         for proc in processors:
             if str(proc.get("type", "")).upper() == "CHUNK":
                 existing_len = proc["args"].get("chunk_length")
                 if existing_len is None:
                     existing_len = proc["args"].get("sequence_length")
-                if existing_len is not None and int(existing_len) != int(
-                    self.sequence_length
+                if (
+                    existing_len is not None
+                    and int(existing_len) != required_raw_chunk_len
                 ):
                     self.raise_error(
                         f"Processor 'CHUNK' has chunk_length={existing_len}, "
-                        f"which conflicts with DataModule sequence_length={self.sequence_length}."
+                        f"which conflicts with required raw chunk length "
+                        f"{required_raw_chunk_len} "
+                        f"(sequence_length={self.sequence_length}, "
+                        f"cg_window={cg_window})."
                     )
-                proc["args"]["chunk_length"] = self.sequence_length
+                proc["args"]["chunk_length"] = required_raw_chunk_len
                 injected = True
                 break
 
@@ -112,7 +119,7 @@ class HeterogeneousAtomisticTrajectoryDataModule(
                 0,
                 {
                     "type": "CHUNK",
-                    "args": {"chunk_length": self.sequence_length},
+                    "args": {"chunk_length": required_raw_chunk_len},
                 },
             )
 
@@ -122,7 +129,7 @@ class HeterogeneousAtomisticTrajectoryDataModule(
     def _initialize_datareaders(self) -> None:
         """
         Resolve ``sequence_length``, inject ``CHUNK`` processors into each datareader,
-        and initialize all datareaders.
+        initialize all datareaders, and auto-populate ``dataset_args['num_species']``.
         """
         self._resolve_sequence_length(inject_into_datareader=False)
 
@@ -138,6 +145,13 @@ class HeterogeneousAtomisticTrajectoryDataModule(
         ]
 
         super()._initialize_datareaders()
+
+        if getattr(self, "species_ids", None) and (
+            self.dataset_args.get("num_species") is None
+        ):
+            self.dataset_args["num_species"] = (
+                max(int(s) for s in self.species_ids) + 1
+            )
 
     def _get_dr_chunk_lengths(self, dr_idx: int) -> Tuple[int, int]:
         """
@@ -156,49 +170,56 @@ class HeterogeneousAtomisticTrajectoryDataModule(
         tuple of (int, int)
             ``(raw_chunk_len, effective_chunk_len)`` before and after coarse-graining.
         """
-        raw_len = max(1, int(getattr(self, "sequence_length", 1) or 1))
-        cg_window = 1
-        if 0 <= dr_idx < len(getattr(self, "datareaders", [])):
-            dr = self.datareaders[dr_idx]
-            if hasattr(dr, "get_processors"):
-                for proc in dr.get_processors():
-                    pid = str(getattr(proc, "_IDENTIFIER", "")).upper()
-                    if pid == "CHUNK":
-                        clen = getattr(proc, "chunk_length", None) or getattr(
-                            proc, "sequence_length", None
-                        )
-                        if clen is not None:
-                            raw_len = max(1, int(clen))
-                    elif pid == "COARSE_GRAIN":
-                        cg = getattr(proc, "cg_window", None)
-                        if cg is not None:
-                            cg_window = max(1, int(cg))
-        eff_len = max(1, raw_len // cg_window)
-        return raw_len, eff_len
+        dr = (
+            self.datareaders[dr_idx]
+            if 0 <= dr_idx < len(getattr(self, "datareaders", []))
+            else None
+        )
+        return self._get_chunk_lengths_for_reader(dr)
 
     def _calculate_indices(self) -> None:
         """
         Calculate leakage-free train, validation, test, and prediction chunk start
         indices for each datareader.
 
-        Prefers mutually non-overlapping chunk positions when sufficient non-overlapping
-        chunks exist; otherwise enforces a chronological purge gap of at least
-        ``raw_chunk_len - 1`` raw frames between consecutive active splits.
+        When ``self.sequential=True``, steps within each split by the configured
+        ``stride`` and enforces a chronological purge gap of
+        ``max(0, ceil(raw_chunk_len / stride) - 1)`` strided steps between
+        consecutive active splits (matching :class:`AtomisticTrajectoryDataModule`).
+        When ``self.sequential=False``, prefers mutually non-overlapping chunk
+        positions if enough exist; otherwise partitions into disjoint chronological
+        blocks with the same purge gap and shuffles within each split.
         """
         self.split_indices_per_dr: List[Dict[str, np.ndarray]] = []
-        seq_len = max(1, int(getattr(self, "sequence_length", 1) or 1))
         stride = max(1, int(getattr(self, "stride", 1) or 1))
 
         train_counts = self._allocate_counts(self.train_size)
         val_counts = self._allocate_counts(self.validation_size)
-        test_counts = (
-            [
-                self._get_dr_max_frames(i) // seq_len
-                for i in range(len(self.datareaders))
+        if self.test_full_dataset:
+            per_dr_caps = [
+                self._get_dr_max_frames(i) for i in range(len(self.datareaders))
             ]
-            if self.test_full_dataset
-            else self._allocate_counts(self.test_size)
-        )
+            if self.test_size >= sum(per_dr_caps):
+                test_counts = list(per_dr_caps)
+            else:
+                raw_alloc = self._allocate_counts(self.test_size)
+                test_counts = [
+                    min(c, cap) for c, cap in zip(raw_alloc, per_dr_caps)
+                ]
+                surplus = self.test_size - sum(test_counts)
+                while surplus > 0:
+                    progressed = False
+                    for idx_dr in range(len(test_counts)):
+                        if surplus <= 0:
+                            break
+                        if test_counts[idx_dr] < per_dr_caps[idx_dr]:
+                            test_counts[idx_dr] += 1
+                            surplus -= 1
+                            progressed = True
+                    if not progressed:
+                        break
+        else:
+            test_counts = self._allocate_counts(self.test_size)
         predict_counts = self._allocate_counts(self.predict_size)
 
         for i in range(len(self.datareaders)):
@@ -224,23 +245,17 @@ class HeterogeneousAtomisticTrajectoryDataModule(
                 )
 
             non_overlap_pos = list(range(0, n_avail, step_non_overlap))
-            if len(non_overlap_pos) >= req_i:
-                if self.sequential:
-                    start = (
-                        random.randint(0, len(non_overlap_pos) - req_i)
-                        if len(non_overlap_pos) > req_i
-                        else 0
-                    )
-                    selected_pos = non_overlap_pos[start : start + req_i]
-                else:
-                    selected_pos = random.sample(non_overlap_pos, req_i)
+            if not self.sequential and len(non_overlap_pos) >= req_i:
+                selected_pos = random.sample(non_overlap_pos, req_i)
 
                 idx_train = avail_indices[np.array(selected_pos[:c_train], dtype=int)]
                 idx_val = avail_indices[
                     np.array(selected_pos[c_train : c_train + c_val], dtype=int)
                 ]
                 if self.test_full_dataset:
-                    idx_test = avail_indices[np.array(non_overlap_pos, dtype=int)]
+                    idx_test = avail_indices[
+                        np.array(non_overlap_pos[:c_test], dtype=int)
+                    ]
                 else:
                     idx_test = avail_indices[
                         np.array(
@@ -301,7 +316,7 @@ class HeterogeneousAtomisticTrajectoryDataModule(
                 idx_train = assigned["train"]
                 idx_val = assigned["val"]
                 idx_test = (
-                    avail_indices.copy()
+                    avail_indices[:c_test].copy()
                     if self.test_full_dataset
                     else assigned["test"]
                 )
@@ -313,6 +328,11 @@ class HeterogeneousAtomisticTrajectoryDataModule(
                 "test": idx_test,
                 "predict": idx_pred,
             })
+
+        if self.test_full_dataset:
+            self.test_size = sum(
+                len(sp["test"]) for sp in self.split_indices_per_dr
+            )
 
     def _create_datasets(self) -> None:
         """Create heterogeneous split datasets and deduplicate shared embedding models."""
@@ -330,54 +350,14 @@ class HeterogeneousAtomisticTrajectoryDataModule(
         when individual frames were skipped or filtered so subsequent chunks never
         drift across sequence boundaries.
         """
-        raw_len, eff_len = self._get_dr_chunk_lengths(dr_idx)
-        if n_frames < eff_len:
-            return []
-
         dr = (
             self.datareaders[dr_idx]
             if 0 <= dr_idx < len(getattr(self, "datareaders", []))
             else None
         )
-        split_positions = getattr(dr, "last_split_frame_positions", None)
-        if (
-            raw_len == eff_len
-            and split_positions is not None
-            and split_idx < len(split_positions)
-            and len(split_positions[split_idx]) == n_frames
-        ):
-            pos_arr = np.asarray(split_positions[split_idx], dtype=int)
-            # Detect whether any frames were dropped relative to contiguous chunk blocks
-            if n_frames > 0 and (
-                n_frames % eff_len != 0
-                or not np.array_equal(pos_arr, np.arange(n_frames, dtype=int))
-            ):
-                slices: List[Tuple[int, int]] = []
-                idx = 0
-                while idx < n_frames:
-                    chunk_id = int(pos_arr[idx]) // raw_len
-                    j = idx + 1
-                    while j < n_frames and int(pos_arr[j]) // raw_len == chunk_id:
-                        j += 1
-                    if j - idx == eff_len:
-                        slices.append((idx, j))
-                    else:
-                        self.log_warn(
-                            f"Dropping incomplete chunk {chunk_id} for species {dr_idx} "
-                            f"(retained {j - idx}/{eff_len} frames after filtering/skipping).",
-                            once=True,
-                        )
-                    idx = j
-                return slices
-
-        if n_frames % eff_len != 0:
-            self.log_warn(
-                f"Species {dr_idx} split {split_idx} has {n_frames} frames, which is not "
-                f"divisible by effective chunk length {eff_len}; truncating trailing "
-                f"{n_frames % eff_len} frame(s)."
-            )
-        n_chunks = n_frames // eff_len
-        return [(c * eff_len, (c + 1) * eff_len) for c in range(n_chunks)]
+        return self._get_complete_chunk_slices_for_reader(
+            dr, split_idx, n_frames, reader_label=f"species {dr_idx}"
+        )
 
     def _combine_split(
         self,

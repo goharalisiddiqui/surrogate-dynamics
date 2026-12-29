@@ -453,21 +453,25 @@ class InternalEnergyPlotter(TimeseriesSimplePlotter):
             import MDAnalysis as mda
 
             selection = getattr(datareader, "selection", "all")
-            u = mda.Universe(top_file)
+            top_format = getattr(datareader, "topology_format", None)
+            u = (
+                mda.Universe(top_file, topology_format=top_format)
+                if top_format is not None
+                else mda.Universe(top_file)
+            )
             mol = u.select_atoms(selection)
 
         solute = mol.residues.atoms
         top = app.Topology()
         chain_map: Dict[str, Any] = {}
-        res_map: Dict[Tuple[str, int], Any] = {}
+        res_map: Dict[int, Any] = {}
         atom_map: Dict[int, Any] = {}
 
         for res in mol.residues:
             seg_key = str(getattr(res, "segid", "") or "")
             if seg_key not in chain_map:
                 chain_map[seg_key] = top.addChain(id=seg_key or None)
-            res_key = (seg_key, int(res.resid))
-            res_map[res_key] = top.addResidue(
+            res_map[int(res.resindex)] = top.addResidue(
                 res.resname, chain_map[seg_key], id=str(res.resid)
             )
 
@@ -480,8 +484,7 @@ class InternalEnergyPlotter(TimeseriesSimplePlotter):
             else:
                 el_sym = el_sym.capitalize()
             elem = app.Element.getBySymbol(el_sym)
-            seg_key = str(getattr(atom, "segid", "") or "")
-            omm_atom = top.addAtom(atom.name, elem, res_map[(seg_key, int(atom.resid))])
+            omm_atom = top.addAtom(atom.name, elem, res_map[int(atom.resindex)])
             atom_map[int(atom.index)] = omm_atom
 
         solute_indices = {int(idx) for idx in solute.indices}
@@ -499,6 +502,15 @@ class InternalEnergyPlotter(TimeseriesSimplePlotter):
                     seen_bonds.add(edge)
                     top.addBond(atom_map[i], atom_map[j])
         else:
+            if len(solute) > len(mol):
+                self.raise_error(
+                    f"{type(self).__name__} cannot parameterize subset selection "
+                    f"({len(mol)} selected atoms out of {len(solute)} solute residue "
+                    "atoms) when the topology file contains no bond records, because "
+                    "unselected atoms would be left unbonded in OpenMM. Provide a "
+                    "topology format with bond information (e.g. TPR/PSF/CONECT PDB) "
+                    "or select complete residues."
+                )
             decoder_bonds = np.asarray(self.embedding_model.decoder_net.bond_index)
             for bi, bj in decoder_bonds:
                 ui, uj = int(mol.indices[int(bi)]), int(mol.indices[int(bj)])
@@ -836,7 +848,7 @@ class InternalEnergyPlotter(TimeseriesSimplePlotter):
         super().plot(data=data, latent=latent, pred=pred, labels=labels, meta=meta)
 
         species_ids = self._extract_species_ids(data=data, labels=labels, meta=meta)
-        expected_key = (id(pred), self._species_ids_cache_key(species_ids))
+        expected_key = self._pred_decode_cache_key(pred, species_ids)
         cached_decoded = getattr(self, "_last_decoded_pred", None)
         if (
             cached_decoded is not None

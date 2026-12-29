@@ -278,7 +278,7 @@ class TimeseriesDataModule(BaseTimeseriesDataModule):
 
     Supports configuring ``sequence_length`` either directly or via
     ``input_chunk_length + output_chunk_length * n_seq_per_sample`` (matching
-    :class:`~surrogate_dynamics.datamodules.sequence.SequenceDataModule`), and
+    :class:`BaseTimeseriesDataModule`), and
     automatically forwards ``sequence_length`` into ``datareader_args``.
     """
 

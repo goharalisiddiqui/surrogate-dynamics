@@ -293,7 +293,9 @@ def apply_lora_to_module(
     target_modules : str or sequence of str, optional
         Names or dotted suffixes of :class:`torch.nn.Linear` layers to wrap with
         :class:`LoRALinear`, or ``"all_linear"``. Defaults to
-        ``["q_proj", "k_proj", "v_proj", "out_proj"]``.
+        ``DEFAULT_LORA_TARGET_MODULES`` (``["q_proj", "k_proj", "v_proj",
+        "out_proj", "query_proj", "key_proj", "value_proj", "qkv_proj",
+        "out"]``).
     trainable_modules : sequence of str, optional
         Optional list of submodule names/prefixes (e.g., ``["in_proj", "out_proj"]``)
         whose full parameters should be unfrozen alongside the LoRA adapters.

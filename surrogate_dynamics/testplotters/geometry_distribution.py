@@ -664,14 +664,22 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
         pred_geom: Dict[str, np.ndarray],
         ref_geom: Dict[str, np.ndarray],
         species_id: Optional[int],
+        skip_topology_labels: bool = False,
+        metric_prefix: str = "geom_",
     ) -> Tuple[
         Dict[str, Tuple[np.ndarray, np.ndarray, List[str]]],
         Dict[str, List[Dict[str, Any]]],
         Dict[str, Dict[str, float]],
     ]:
         """Deduplicate elements, compute per-element similarity metrics, and aggregate per family."""
-        topo_indices = resolve_species_topology_indices(self.embedding_model, species_id)
-        z_list = resolve_species_atomic_numbers(self.embedding_model, species_id)
+        if skip_topology_labels:
+            topo_indices: Dict[str, List[List[int]]] = {}
+            z_list: Optional[List[int]] = None
+        else:
+            topo_indices = resolve_species_topology_indices(
+                self.embedding_model, species_id
+            )
+            z_list = resolve_species_atomic_numbers(self.embedding_model, species_id)
         dedup = bool(self.deduplicate_pairs)
 
         aligned_arrays: Dict[str, Tuple[np.ndarray, np.ndarray, List[str]]] = {}
@@ -744,7 +752,7 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
             aggregated[coord_key] = agg
             for k_stat, v_stat in agg.items():
                 if k_stat != "n_elements":
-                    self.set_metric(f"geom_elem_{coord_key}_{k_stat}", v_stat)
+                    self.set_metric(f"{metric_prefix}elem_{coord_key}_{k_stat}", v_stat)
 
         overall: Dict[str, float] = {
             "n_elements_total": float(len(all_js_sims)),
@@ -756,7 +764,7 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
         aggregated["overall"] = overall
         for k_stat, v_stat in overall.items():
             if k_stat != "n_elements_total":
-                self.set_metric(f"geom_{k_stat}", v_stat)
+                self.set_metric(f"{metric_prefix}{k_stat}", v_stat)
 
         return aligned_arrays, per_element_metrics, aggregated
 
@@ -1385,18 +1393,21 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
                 raw_sids = np.array([int(dm_sids[0])], dtype=np.int64)
 
         species_label = "all"
-        if raw_sids is not None and len(raw_sids) > 0:
-            uniq = np.unique(raw_sids)
-            name_map = self._resolve_species_name_map(uniq)
-            species_label = ", ".join(name_map[int(s)] for s in uniq)
-
-        primary_sid: Optional[int] = None
+        uniq_sids = np.array([], dtype=np.int64)
+        name_map: Dict[int, str] = {}
         if raw_sids is not None and len(raw_sids) > 0:
             uniq_sids = np.unique(raw_sids)
-            if len(uniq_sids) == 1:
-                primary_sid = int(uniq_sids[0])
+            name_map = self._resolve_species_name_map(uniq_sids)
+            species_label = ", ".join(name_map[int(s)] for s in uniq_sids)
 
-        expected_cache_key = (id(pred), self._species_ids_cache_key(raw_sids))
+        primary_sid: Optional[int] = None
+        is_pooled_multispecies = False
+        if len(uniq_sids) == 1:
+            primary_sid = int(uniq_sids[0])
+        elif len(uniq_sids) > 1:
+            is_pooled_multispecies = True
+
+        expected_cache_key = self._pred_decode_cache_key(pred, raw_sids)
         cached_decoded = getattr(self, "_last_decoded_pred", None)
         if (
             cached_decoded is not None
@@ -1425,11 +1436,21 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
 
         aligned_pred_geom = pred_geom
         selected_auto_idx = 0
-        if self.align_automorphisms and primary_ref_key == "raw_topology":
+        if (
+            self.align_automorphisms
+            and primary_ref_key == "raw_topology"
+            and not is_pooled_multispecies
+        ):
             aligned_pred_geom, selected_auto_idx = self._align_pred_by_automorphism(
                 pred_geom=pred_geom,
                 ref_geom=refs[primary_ref_key],
                 species_id=primary_sid,
+            )
+        elif is_pooled_multispecies and self.align_automorphisms:
+            self.log_info(
+                "GeometryDistributionPlotter: multiple species present in predictions "
+                f"({species_label}); skipping pooled automorphism alignment and "
+                "evaluating each species with its own topology and automorphisms."
             )
 
         metrics_by_ref: Dict[str, Dict[str, Dict[str, float]]] = {}
@@ -1466,6 +1487,7 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
                 pred_geom=aligned_pred_geom,
                 ref_geom=refs[primary_ref_key],
                 species_id=primary_sid,
+                skip_topology_labels=is_pooled_multispecies,
             )
         )
         if self.plot_per_element and aligned_arrays:
@@ -1482,6 +1504,69 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
                 n_rollout_frames=n_rollout_frames,
             )
 
+        per_species_summary: Dict[str, Any] = {}
+        if is_pooled_multispecies and raw_sids is not None:
+            aligned_sids = self._align_species_length(raw_sids, n_rollout_frames)
+            for sid_val in uniq_sids:
+                sid_int = int(sid_val)
+                sp_mask = aligned_sids == sid_int
+                n_sp_frames = int(np.sum(sp_mask))
+                if n_sp_frames == 0:
+                    continue
+                sp_name = name_map.get(sid_int, f"species_{sid_int}")
+                sp_pred_geom = {k: v[sp_mask] for k, v in pred_geom.items()}
+                sp_refs = self._get_references(
+                    fallback_species_ids=np.full(n_sp_frames, sid_int, dtype=np.int64),
+                    target_species_id=sid_int,
+                )
+                if not sp_refs:
+                    continue
+                sp_primary_ref = (
+                    "raw_topology"
+                    if "raw_topology" in sp_refs
+                    else next(iter(sp_refs.keys()))
+                )
+                sp_aligned_pred = sp_pred_geom
+                sp_auto_idx = 0
+                if self.align_automorphisms and sp_primary_ref == "raw_topology":
+                    sp_aligned_pred, sp_auto_idx = self._align_pred_by_automorphism(
+                        pred_geom=sp_pred_geom,
+                        ref_geom=sp_refs[sp_primary_ref],
+                        species_id=sid_int,
+                    )
+                sp_metrics_by_ref: Dict[str, Dict[str, Dict[str, float]]] = {}
+                for r_key, r_geom in sp_refs.items():
+                    sp_metrics_by_ref[r_key] = {}
+                    r_pref = "" if r_key == sp_primary_ref else f"{r_key}_"
+                    p_eval = sp_aligned_pred if r_key == "raw_topology" else sp_pred_geom
+                    for coord_key, _, _, is_circ in self._COORD_SPECS:
+                        if coord_key not in p_eval or coord_key not in r_geom:
+                            continue
+                        m = self._compute_coord_metrics(
+                            r_geom[coord_key], p_eval[coord_key], is_circular=is_circ
+                        )
+                        sp_metrics_by_ref[r_key][coord_key] = m
+                        for stat_name, val in m.items():
+                            self.set_metric(
+                                f"geom_{sp_name}_{r_pref}{coord_key}_{stat_name}", val
+                            )
+                _, sp_per_elem, sp_agg = self._compute_per_element_evaluation(
+                    pred_geom=sp_aligned_pred,
+                    ref_geom=sp_refs[sp_primary_ref],
+                    species_id=sid_int,
+                    skip_topology_labels=False,
+                    metric_prefix=f"geom_{sp_name}_",
+                )
+                per_species_summary[sp_name] = {
+                    "species_id": sid_int,
+                    "n_rollout_frames": n_sp_frames,
+                    "primary_reference": sp_primary_ref,
+                    "selected_automorphism_index": sp_auto_idx,
+                    "aggregated": sp_agg,
+                    "per_element": sp_per_elem,
+                    "metrics": sp_metrics_by_ref,
+                }
+
         if self.save_metrics_json:
             def _sanitize_json(obj: Any) -> Any:
                 if isinstance(obj, dict):
@@ -1495,7 +1580,7 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
                     return int(obj)
                 return obj
 
-            summary = _sanitize_json({
+            summary_payload: Dict[str, Any] = {
                 "species": species_label,
                 "primary_reference": primary_ref_key,
                 "selected_automorphism_index": selected_auto_idx,
@@ -1505,7 +1590,10 @@ class GeometryDistributionPlotter(TimeseriesSimplePlotter):
                 "pooled_metrics": metrics_by_ref,
                 "metrics": metrics_by_ref,
                 "drift_w1": drift_w1,
-            })
+            }
+            if per_species_summary:
+                summary_payload["per_species"] = per_species_summary
+            summary = _sanitize_json(summary_payload)
             out_json = os.path.join(self.outpath, "geometry_distribution_metrics.json")
             with open(out_json, "w") as f:
                 json.dump(summary, f, indent=2, allow_nan=False)

@@ -51,6 +51,8 @@ class Moirai2(AutoregressivePropagatorBase):
         "lora": False,
         "lora_args": None,
         "freeze_backbone": False,
+        "cache_dir": None,
+        "local_files_only": False,
     })
 
     @staticmethod
@@ -255,9 +257,11 @@ class Moirai2(AutoregressivePropagatorBase):
         pretrained_ckpt = self.pretrain_weights
         if pretrained_ckpt is not None:
             try:
-                self.propagator = Moirai2Module.from_pretrained(pretrained_ckpt).to(
-                    dtype=torch.get_default_dtype()
-                )
+                self.propagator = Moirai2Module.from_pretrained(
+                    pretrained_ckpt,
+                    cache_dir=self.cache_dir,
+                    local_files_only=bool(self.local_files_only),
+                ).to(dtype=torch.get_default_dtype())
             except Exception as e:
                 self.raise_error(
                     f"Error occurred while loading pre-trained weights from '{pretrained_ckpt}': {e}"
@@ -1140,13 +1144,45 @@ class Moirai2(AutoregressivePropagatorBase):
         dictionary, a 3-D tensor ``(batch, sequence_length, target_dim)``, or
         explicit tensor arguments.
         """
+        def _sanitize_with_mask(
+            tensor: Optional[torch.Tensor],
+            provided_mask: Optional[torch.Tensor],
+        ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+            if tensor is None:
+                return None, provided_mask
+            valid = ~torch.isnan(tensor)
+            if provided_mask is not None:
+                obs = (
+                    provided_mask.to(device=tensor.device, dtype=torch.bool) & valid
+                )
+            else:
+                obs = valid
+            clean = (
+                torch.nan_to_num(tensor, nan=0.0)
+                if tensor.is_floating_point()
+                else tensor
+            )
+            return clean, obs
+
         if isinstance(data, dict):
+            past_t, past_obs = _sanitize_with_mask(
+                data["past_target"], data.get("past_observed_target")
+            )
+            fut_t, fut_obs = _sanitize_with_mask(
+                data.get("future_target", None),
+                data.get("future_observed_target", None),
+            )
+            feat_dyn, obs_feat_dyn = _sanitize_with_mask(
+                data.get("feat_dynamic_real", None),
+                data.get("observed_feat_dynamic_real", None),
+            )
+            past_feat_dyn, past_obs_feat_dyn = _sanitize_with_mask(
+                data.get("past_feat_dynamic_real", None),
+                data.get("past_observed_feat_dynamic_real", None),
+            )
             return {
-                "past_target": data["past_target"],
-                "past_observed_target": data.get(
-                    "past_observed_target",
-                    ~torch.isnan(data["past_target"]),
-                ),
+                "past_target": past_t,
+                "past_observed_target": past_obs,
                 "past_is_pad": data.get(
                     "past_is_pad",
                     torch.zeros(
@@ -1155,32 +1191,37 @@ class Moirai2(AutoregressivePropagatorBase):
                         device=data["past_target"].device,
                     ),
                 ),
-                "future_target": data.get("future_target", None),
-                "future_observed_target": data.get("future_observed_target", None),
+                "future_target": fut_t,
+                "future_observed_target": fut_obs,
                 "future_is_pad": data.get("future_is_pad", None),
-                "feat_dynamic_real": data.get("feat_dynamic_real", None),
-                "observed_feat_dynamic_real": data.get(
-                    "observed_feat_dynamic_real", None
-                ),
-                "past_feat_dynamic_real": data.get("past_feat_dynamic_real", None),
-                "past_observed_feat_dynamic_real": data.get(
-                    "past_observed_feat_dynamic_real", None
-                ),
+                "feat_dynamic_real": feat_dyn,
+                "observed_feat_dynamic_real": obs_feat_dyn,
+                "past_feat_dynamic_real": past_feat_dyn,
+                "past_observed_feat_dynamic_real": past_obs_feat_dyn,
             }
 
         if isinstance(data, torch.Tensor):
             if past_observed_target is not None and past_is_pad is not None:
+                clean_past, clean_past_obs = _sanitize_with_mask(
+                    data, past_observed_target
+                )
+                clean_feat, clean_obs_feat = _sanitize_with_mask(
+                    feat_dynamic_real, observed_feat_dynamic_real
+                )
+                clean_past_feat, clean_past_obs_feat = _sanitize_with_mask(
+                    past_feat_dynamic_real, past_observed_feat_dynamic_real
+                )
                 return {
-                    "past_target": data,
-                    "past_observed_target": past_observed_target,
+                    "past_target": clean_past,
+                    "past_observed_target": clean_past_obs,
                     "past_is_pad": past_is_pad,
                     "future_target": None,
                     "future_observed_target": None,
                     "future_is_pad": None,
-                    "feat_dynamic_real": feat_dynamic_real,
-                    "observed_feat_dynamic_real": observed_feat_dynamic_real,
-                    "past_feat_dynamic_real": past_feat_dynamic_real,
-                    "past_observed_feat_dynamic_real": past_observed_feat_dynamic_real,
+                    "feat_dynamic_real": clean_feat,
+                    "observed_feat_dynamic_real": clean_obs_feat,
+                    "past_feat_dynamic_real": clean_past_feat,
+                    "past_observed_feat_dynamic_real": clean_past_obs_feat,
                 }
 
             seq_tensor = data

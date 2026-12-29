@@ -95,7 +95,7 @@ datamodule_args:
 
 Defined in [`atomistic_trajectory.py`](atomistic_trajectory.py). Inherits from `collective_encoder.datamodules.coordinates.CoordinatesDataModule` and `BaseTimeseriesDataModule`.
 
-Loads single-species MD trajectories as contiguous chunks of `sequence_length` consecutive frames. Automatically injects a `CHUNK` processor (`{"type": "CHUNK", "args": {"chunk_length": sequence_length}}`) into `datareader_args["processors"]` (or validates/updates an existing `CHUNK` or `COARSE_GRAIN` processor).
+Loads single-species MD trajectories as contiguous chunks of `sequence_length` consecutive frames. Automatically injects a `CHUNK` processor (`{"type": "CHUNK", "args": {"chunk_length": sequence_length * cg_window}}`) into `datareader_args["processors"]` (scaling automatically by `cg_window` when a `COARSE_GRAIN` processor is configured, validating any existing `CHUNK` processor, and dropping incomplete chunks if a `FILTER` processor or frame read error removes frames).
 
 ### Configuration Usage
 
@@ -139,10 +139,10 @@ Defined in [`heterogeneous_atomistic_trajectory.py`](heterogeneous_atomistic_tra
 
 Inherits from `collective_encoder.datamodules.coordinates_hetro.HeterogeneousCoordinatesDataModule` and `AtomisticTrajectoryDataModule`.
 
-Reads contiguous sequence chunks from multiple molecular species (`datareaders` list), injecting a `CHUNK` processor into every datareader config. When combining splits across species:
-- Intra-chunk frame contiguity is **always strictly preserved** (every chunk comes from a single species).
+Reads contiguous sequence chunks from multiple molecular species (`datareaders` list), injecting a `CHUNK` processor (scaled by `cg_window` when `COARSE_GRAIN` is configured) into every datareader config and auto-populating `dataset_args["num_species"] = max(species_ids) + 1` when omitted. When combining splits across species:
+- Intra-chunk frame contiguity is **always strictly preserved** (every chunk comes from a single species, and incomplete chunks caused by `FILTER` or skipped frames are dropped).
 - When `sequential: False`, complete sequence chunks are shuffled across species (never individual frames).
-- When `sequential: True`, chunks remain ordered per species (recommended for test/predict evaluation).
+- When `sequential: True`, chunks step by the configured `stride` within each split with a leakage-free purge gap between consecutive splits and remain ordered per species (recommended for test/predict evaluation).
 
 ### Configuration Usage
 
@@ -194,14 +194,17 @@ datamodule_args:
 | :--- | :--- | :--- | :--- | :--- |
 | `batch_size` | `int` | `1` | `BaseDataModule` | Training DataLoader batch size (overridable when using `load_datamodule`). |
 | `validation_size` | `int` | `0` | `BaseDataModule` | Number of validation datapoints/chunks. |
-| `val_batch_size` | `int` | `0` | `BaseDataModule` | Validation DataLoader batch size (`0` defaults to `batch_size`; overridable on load). |
+| `val_batch_size` | `int` | `0` | `BaseDataModule` | Validation DataLoader batch size (`0` defaults to the full validation split size; overridable on load). |
 | `test_size` | `int` | `0` | `BaseDataModule` | Number of test datapoints/chunks. |
-| `test_batch_size` | `int` | `0` | `BaseDataModule` | Test DataLoader batch size (`0` defaults to `batch_size`; overridable on load). |
+| `test_batch_size` | `int` | `0` | `BaseDataModule` | Test DataLoader batch size (`0` defaults to the full test split size; overridable on load). |
 | `predict_size` | `int` | `0` | `BaseDataModule` | Number of predict datapoints/chunks (e.g., for autoregressive rollout warmups). |
-| `predict_batch_size` | `int` | `0` | `BaseDataModule` | Predict DataLoader batch size (`0` defaults to `batch_size`). |
+| `predict_batch_size` | `int` | `0` | `BaseDataModule` | Predict DataLoader batch size (`0` defaults to the full predict split size). |
 | `norm_type` | `str \| None` | `"standard"` | `BaseDataModule` | Normalization scaler type (`"standard"`, `"minmax"`, `None`, etc.). |
 | `num_workers` | `int` | `1` | `BaseDataModule` | PyTorch DataLoader worker count (overridable on load). |
-| `persistent_workers` | `bool` | `True` | `BaseDataModule` | Keep DataLoader workers alive between epochs when `num_workers > 0`. |
+| `persistent_workers` | `bool` | `True` | `BaseDataModule` | Keep DataLoader workers alive between epochs when `num_workers > 0` (overridable on load). |
+| `drop_last` | `bool` | `False` | `BaseDataModule` | Drop the final incomplete batch in training DataLoaders when dataset size is not divisible by `batch_size`. |
+| `lag` | `int` | `0` | `BaseDataModule` | Optional time-lag step for lagged pair training in `collective-encoder` (overridable on load). |
+| `symmetric_lag` | `bool` | `False` | `BaseDataModule` | Include reverse-time lagged pairs when `lag > 0` (overridable on load). |
 | `data_analysers` | `list[dict] \| None` | `None` | `BaseDataModule` | Analysers executed at the end of DataModule preparation. |
 | `labeler_type` | `str \| None` | `None` | `CoordinatesDataModule` | Coordinate labeler identifier (e.g., `"DUMMY"`, `"TOPOLOGY"`, `"DIHEDRAL"`). |
 | `labeler_args` | `dict \| None` | `None` | `CoordinatesDataModule` | Arguments forwarded to `labeler_type`. |
@@ -209,12 +212,13 @@ datamodule_args:
 | `dataset_args` | `dict \| None` | `None` | `CoordinatesDataModule` | Arguments forwarded to `dataset_type`. |
 | `test_full_dataset` | `bool` | `False` | `CoordinatesDataModule` | Use the entire trajectory for the test split (mutually exclusive with `test_size > 0`). |
 | `sequential` | `bool` | `False` | `CoordinatesDataModule` | Keep splits and chunks in sequential order instead of shuffling chunks. |
-| `max_datapoints` | `int \| None` | `None` | `CoordinatesDataModule` | Maximum number of datapoints/chunks considered from the source. |
-| `max_frames` | `int \| None` | `None` | `CoordinatesDataModule` | Maximum number of raw trajectory frames read from each source. |
+| `stride` | `int` | `1` | `CoordinatesDataModule` | Stride between consecutive candidate chunk start indices along the trajectory. |
+| `max_datapoints` | `int \| None` | `None` | `CoordinatesDataModule` | Maximum number of datapoints/chunks considered from the source(s). |
+| `max_frames` | `int \| None` | `None` | `HeterogeneousCoordinatesDataModule` | Backward-compatible alias for `max_datapoints` when `max_datapoints` is omitted. |
 | `datareader_type` | `str` | `"COMPRESSED_TRAJECTORY"` | `HeterogeneousCoordinatesDataModule` | Default datareader type for entries in `datareaders` that do not specify one individually. |
 | `mixing_strategy` | `str` | `"balanced"` | `HeterogeneousCoordinatesDataModule` | Strategy for allocating split sizes across multiple species (`"balanced"`, `"proportional"`, etc.). |
 
-> **Overrides with `load_datamodule`**: When reusing a saved `datamodule.pth` during training/testing/prediction, `collective-encoder` permits overriding `batch_size`, `val_batch_size`, `test_batch_size`, and `num_workers` via `datamodule_args`.
+> **Overrides with `load_datamodule`**: When reusing a saved `datamodule.pth` during training/testing/prediction, `collective-encoder` permits overriding `batch_size`, `val_batch_size`, `test_batch_size`, `num_workers`, `persistent_workers`, `lag`, and `symmetric_lag` via `datamodule_args`.
 
 ---
 

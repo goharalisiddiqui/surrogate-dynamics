@@ -1,6 +1,6 @@
 import os
 import warnings
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -53,6 +53,45 @@ def _load_npy_cached(path: str, label: str = "Data") -> np.ndarray:
     return arr
 
 
+def _require_fields(
+    args: Optional[Dict[str, Any]],
+    fields: List[str],
+    strategy: str,
+) -> Dict[str, Any]:
+    """
+    Validate that all required keys are present in ``args`` for ``strategy``.
+
+    Parameters
+    ----------
+    args : dict or None
+        Noise argument dictionary.
+    fields : list of str
+        Required key names.
+    strategy : str
+        Name of the noise sampling strategy used in error messages.
+
+    Returns
+    -------
+    dict of str to Any
+        Validated argument dictionary.
+
+    Raises
+    ------
+    ValueError
+        If ``args`` is missing, not a dictionary, or lacks any key in ``fields``.
+    """
+    if not isinstance(args, dict):
+        raise ValueError(
+            f"Missing required noise_args {fields} for '{strategy}'."
+        )
+    missing = validate_required_fields(args, fields)
+    if isinstance(missing, list):
+        raise ValueError(
+            f"Missing required key(s) {missing} in noise_args for '{strategy}'."
+        )
+    return args
+
+
 def fixed_variance(
     mu: torch.Tensor, sigma: torch.Tensor, args: Optional[Dict[str, Any]]
 ) -> torch.Tensor:
@@ -78,9 +117,8 @@ def fixed_variance(
     ValueError
         If ``"variance"`` is missing from ``args`` or is negative.
     """
-    if args is None or "variance" not in args:
-        raise ValueError("Missing 'variance' key in noise_args for fixed_variance")
-    variance = float(args["variance"])
+    valid_args = _require_fields(args, ["variance"], "fixed_variance")
+    variance = float(valid_args["variance"])
     if variance < 0.0:
         raise ValueError(f"'variance' must be non-negative, got {variance}")
     std = torch.as_tensor(variance, device=mu.device, dtype=mu.dtype).sqrt()
@@ -111,10 +149,10 @@ def scaled_variance(
     Raises
     ------
     ValueError
-        If ``scale_factor`` is negative.
+        If ``scale_factor`` is missing or negative.
     """
-    validate_required_fields(args or {}, ["scale_factor"])
-    scale_factor = float(args["scale_factor"])
+    valid_args = _require_fields(args, ["scale_factor"], "scaled_variance")
+    scale_factor = float(valid_args["scale_factor"])
     if scale_factor < 0.0:
         raise ValueError(f"'scale_factor' must be non-negative, got {scale_factor}")
     return torch.normal(mu, sigma * scale_factor)
@@ -145,12 +183,14 @@ def variance_by_dimension_mean(
     Raises
     ------
     ValueError
-        If the file is missing, ``scale_factor`` is negative, or its shape does
-        not match ``mu.shape[-1]``.
+        If ``"mu_data_file"`` is missing, the file is missing, ``scale_factor``
+        is negative, or its shape does not match ``mu.shape[-1]``.
     """
-    validate_required_fields(args or {}, ["mu_data_file"])
-    mu_data_file = args["mu_data_file"]
-    scale_factor = float(args.get("scale_factor", 1.0))
+    valid_args = _require_fields(
+        args, ["mu_data_file"], "variance_by_dimension_mean"
+    )
+    mu_data_file = valid_args["mu_data_file"]
+    scale_factor = float(valid_args.get("scale_factor", 1.0))
     if scale_factor < 0.0:
         raise ValueError(f"'scale_factor' must be non-negative, got {scale_factor}")
 
@@ -171,7 +211,11 @@ def variance_by_dimension_mean(
 
 
 def variance_by_dimension_sample(
-    mu: torch.Tensor, sigma: torch.Tensor, args: Optional[Dict[str, Any]]
+    mu: torch.Tensor,
+    sigma: torch.Tensor,
+    args: Optional[Dict[str, Any]],
+    rng: Optional[np.random.Generator] = None,
+    torch_rng: Optional[torch.Generator] = None,
 ) -> torch.Tensor:
     """
     Sample from a Gaussian distribution using per-dimension variances drawn from a
@@ -186,7 +230,12 @@ def variance_by_dimension_sample(
         Predicted standard deviation tensor.
     args : dict
         Noise configuration dictionary containing ``"mu_data_file"``,
-        ``"var_data_file"``, and optional ``"scale_factor"``.
+        ``"var_data_file"``, and optional ``"scale_factor"`` / ``"seed"``.
+    rng : np.random.Generator, optional
+        Optional persistent NumPy random generator for drawing per-dimension
+        variances across rollout steps.
+    torch_rng : torch.Generator, optional
+        Optional persistent PyTorch random generator for drawing Gaussian noise.
 
     Returns
     -------
@@ -196,13 +245,15 @@ def variance_by_dimension_sample(
     Raises
     ------
     ValueError
-        If either file is missing, ``scale_factor`` is negative, or its shape
-        does not match ``mu.shape[-1]``.
+        If required keys or files are missing, ``scale_factor`` is negative, or
+        array shapes do not match ``mu.shape[-1]``.
     """
-    validate_required_fields(args or {}, ["mu_data_file", "var_data_file"])
-    mu_data_file = args["mu_data_file"]
-    var_data_file = args["var_data_file"]
-    scale_factor = float(args.get("scale_factor", 1.0))
+    valid_args = _require_fields(
+        args, ["mu_data_file", "var_data_file"], "variance_by_dimension_sample"
+    )
+    mu_data_file = valid_args["mu_data_file"]
+    var_data_file = valid_args["var_data_file"]
+    scale_factor = float(valid_args.get("scale_factor", 1.0))
     if scale_factor < 0.0:
         raise ValueError(f"'scale_factor' must be non-negative, got {scale_factor}")
 
@@ -224,12 +275,16 @@ def variance_by_dimension_sample(
     # var_data stores the variance of the per-dimension variance (var_of_var);
     # normal sampling expects standard deviation (scale = sqrt(var_of_var)).
     std_of_var = np.sqrt(np.clip(var_data, 0.0, None))
-    seed = args.get("seed")
-    if seed is not None:
-        rng = np.random.default_rng(int(seed))
+    if rng is not None:
         sampled_var = rng.normal(mu_data, std_of_var)
     else:
-        sampled_var = np.random.normal(mu_data, std_of_var)
+        seed = valid_args.get("seed")
+        if seed is not None:
+            sampled_var = np.random.default_rng(int(seed)).normal(
+                mu_data, std_of_var
+            )
+        else:
+            sampled_var = np.random.normal(mu_data, std_of_var)
     var = np.clip(sampled_var * scale_factor, a_min=0.0, a_max=None)
     sig = torch.sqrt(
         torch.from_numpy(np.asarray(var, dtype=np.float64)).to(
@@ -237,6 +292,8 @@ def variance_by_dimension_sample(
         )
     )
 
+    if torch_rng is not None:
+        return torch.normal(mu, sig.expand_as(mu), generator=torch_rng)
     return torch.normal(mu, sig.expand_as(mu))
 
 
@@ -306,6 +363,48 @@ class ModifiedGaussianLikelihood(GaussianLikelihood):
         self.noise_args = (
             noise_cfg.get("args", {}) if isinstance(noise_cfg, dict) else {}
         )
+        self._rng_seed: Optional[int] = None
+        self._np_rng: Optional[np.random.Generator] = None
+        self._torch_rngs: Dict[str, torch.Generator] = {}
+        raw_seed = (
+            self.noise_args.get("seed")
+            if isinstance(self.noise_args, dict)
+            else None
+        )
+        if raw_seed is not None:
+            self._init_rng(int(raw_seed))
+
+    def _init_rng(self, seed: int) -> None:
+        """Initialize persistent NumPy and PyTorch RNG state from ``seed``."""
+        self._rng_seed = int(seed)
+        self._np_rng = np.random.default_rng(self._rng_seed)
+        self._torch_rngs = {}
+
+    def _get_rngs(
+        self,
+        noise_args: Optional[Dict[str, Any]],
+        device: torch.device,
+    ) -> Tuple[Optional[np.random.Generator], Optional[torch.Generator]]:
+        """
+        Return persistent ``(np_rng, torch_rng)`` generators when ``seed`` is
+        configured in ``noise_args``, initializing once per seed so consecutive
+        rollout calls draw distinct yet reproducible samples.
+        """
+        raw_seed = (
+            noise_args.get("seed") if isinstance(noise_args, dict) else None
+        )
+        if raw_seed is None:
+            return None, None
+        seed_int = int(raw_seed)
+        if self._np_rng is None or self._rng_seed != seed_int:
+            self._init_rng(seed_int)
+        dev_key = str(device)
+        torch_rng = self._torch_rngs.get(dev_key)
+        if torch_rng is None:
+            torch_rng = torch.Generator(device=device)
+            torch_rng.manual_seed(seed_int)
+            self._torch_rngs[dev_key] = torch_rng
+        return self._np_rng, torch_rng
 
     def sample(
         self,
@@ -342,5 +441,16 @@ class ModifiedGaussianLikelihood(GaussianLikelihood):
         if effective_noise_type not in _REGISTRY:
             raise ValueError(
                 f"Unknown noise_type '{effective_noise_type}'. Available: {list(_REGISTRY.keys())}"
+            )
+        if effective_noise_type == "variance_by_dimension_sample":
+            np_rng, torch_rng = self._get_rngs(
+                effective_noise_args, model_output.device
+            )
+            return variance_by_dimension_sample(
+                mu,
+                sigma,
+                effective_noise_args,
+                rng=np_rng,
+                torch_rng=torch_rng,
             )
         return _REGISTRY[effective_noise_type](mu, sigma, effective_noise_args)

@@ -2,7 +2,6 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import matplotlib.pyplot as plt
 import numpy as np
-from collective_encoder.utils import compute_mfpt_matrix
 from matplotlib import cm
 from scipy.optimize import linear_sum_assignment, minimize
 from sklearn.neighbors import KernelDensity
@@ -65,17 +64,22 @@ class MSMPlotter(TimeseriesSimplePlotter):
           when periodic) for deduplicating and matching minima.
         - ``lag`` (int, default 1): Lag time (in trajectory steps) for MSM transition
           matrix and MFPT estimation.
-        - ``reference_minima`` (str or list or numpy.ndarray or None, default "ALA2"):
+        - ``reference_minima`` (str or list or numpy.ndarray or None, default None):
           Reference minima positions for recall evaluation (``"ALA2"`` uses the
           12 reference Alanine Dipeptide minima, a custom ``(M, 2)`` array/list, or
           ``None`` to skip reference matching).
         - ``n_minima_compare`` (int, default 3): Number of top reference minima to
           compare against when ``reference_minima`` is provided.
+        - ``reversible`` (bool, default True): When ``True``, symmetrizes the
+          transition count matrix as ``0.5 * (C + C.T)`` to enforce detailed
+          balance for equilibrium transition probabilities and MFPTs; when
+          ``False``, uses directed transition counts ``C``.
     kwargs : dict
         Additional keyword arguments forwarded to :class:`TimeseriesSimplePlotter`.
     """
 
     _IDENTIFIER = "MSM"
+    _PRESERVE_SEQUENCE_DIM: bool = True
     _OPTIONAL_ARGS = TimeseriesSimplePlotter._OPTIONAL_ARGS.copy()
     _OPTIONAL_ARGS.update({
         "x": None,
@@ -89,8 +93,9 @@ class MSMPlotter(TimeseriesSimplePlotter):
         "n_BFGS_runs": 100,
         "minima_tolerance": 0.1,
         "lag": 1,
-        "reference_minima": "ALA2",
+        "reference_minima": None,
         "n_minima_compare": 3,
+        "reversible": True,
         "random_seed": None,
     })
 
@@ -180,12 +185,12 @@ class MSMPlotter(TimeseriesSimplePlotter):
                 for dy in (-two_pi, 0.0, two_pi)
             ]
             tiled = np.concatenate([coords + s for s in shifts], axis=0)
-            return KernelDensity(kernel="gaussian", bandwidth=float(self.kde_sigma)).fit(
-                tiled
-            )
-        return KernelDensity(kernel="gaussian", bandwidth=float(self.kde_sigma)).fit(
-            coords
-        )
+            return KernelDensity(
+                kernel="gaussian", bandwidth=float(self.kde_sigma), rtol=1e-4
+            ).fit(tiled)
+        return KernelDensity(
+            kernel="gaussian", bandwidth=float(self.kde_sigma), rtol=1e-4
+        ).fit(coords)
 
     def _plot_kde(
         self,
@@ -248,13 +253,99 @@ class MSMPlotter(TimeseriesSimplePlotter):
         plt.tight_layout()
         return fig, ax, fes
 
+    @staticmethod
+    def _extract_grid_local_minima(
+        fes_grid: np.ndarray,
+        x_grid: np.ndarray,
+        y_grid: np.ndarray,
+        periodic: bool = True,
+    ) -> List[np.ndarray]:
+        """
+        Identify discrete 2-D local minima on ``fes_grid`` sorted by ascending
+        free energy to provide high-quality BFGS starting seeds.
+
+        Parameters
+        ----------
+        fes_grid : numpy.ndarray
+            2-D Free Energy Surface array of shape ``(ny, nx)``.
+        x_grid : numpy.ndarray
+            2-D meshgrid of X coordinates matching ``fes_grid``.
+        y_grid : numpy.ndarray
+            2-D meshgrid of Y coordinates matching ``fes_grid``.
+        periodic : bool, default True
+            Whether to wrap neighbor comparisons periodically across edges.
+
+        Returns
+        -------
+        list of numpy.ndarray
+            Candidate seed coordinates ``[x, y]`` sorted by ascending FES.
+        """
+        fes = np.asarray(fes_grid, dtype=np.float64)
+        if fes.ndim != 2 or fes.shape[0] < 3 or fes.shape[1] < 3:
+            return []
+        finite = np.isfinite(fes)
+        if not np.any(finite):
+            return []
+        work = np.where(finite, fes, np.inf)
+
+        if periodic:
+            is_min = finite.copy()
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if dx == 0 and dy == 0:
+                        continue
+                    shifted = np.roll(np.roll(work, shift=dy, axis=0), shift=dx, axis=1)
+                    is_min &= work <= shifted
+            # Exclude completely flat regions where all 8 neighbors equal center
+            strict_lower = np.zeros_like(is_min)
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if dx == 0 and dy == 0:
+                        continue
+                    shifted = np.roll(np.roll(work, shift=dy, axis=0), shift=dx, axis=1)
+                    strict_lower |= work < shifted
+            is_min &= strict_lower
+        else:
+            padded = np.pad(work, pad_width=1, mode="constant", constant_values=np.inf)
+            center = padded[1:-1, 1:-1]
+            is_min = finite.copy()
+            strict_lower = np.zeros_like(is_min)
+            ny, nx = fes.shape
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if dx == 0 and dy == 0:
+                        continue
+                    nbr = padded[1 + dy : 1 + dy + ny, 1 + dx : 1 + dx + nx]
+                    is_min &= center <= nbr
+                    strict_lower |= center < nbr
+            is_min &= strict_lower
+
+        ys, xs = np.where(is_min)
+        if ys.size == 0:
+            return []
+        vals = fes[ys, xs]
+        order = np.argsort(vals)
+        return [
+            np.array([float(x_grid[ys[k], xs[k]]), float(y_grid[ys[k], xs[k]])], dtype=np.float64)
+            for k in order
+        ]
+
     def _find_kde_minima(
         self,
         kde: KernelDensity,
         bounds: Tuple[Tuple[float, float], Tuple[float, float]],
+        fes_grid: Optional[np.ndarray] = None,
+        x_grid: Optional[np.ndarray] = None,
+        y_grid: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """
         Identify local minima of the negative log-density via multi-start BFGS.
+
+        When ``fes_grid``, ``x_grid``, and ``y_grid`` are supplied, seeds BFGS
+        from discrete 2-D grid local minima before drawing remaining random
+        restarts. Every converged point is validated for non-negligible density
+        and strictly positive-definite local curvature so zero-density plateaus,
+        saddle points, and maxima are rejected.
 
         Parameters
         ----------
@@ -262,6 +353,12 @@ class MSMPlotter(TimeseriesSimplePlotter):
             Fitted 2-D KDE model.
         bounds : tuple of ((float, float), (float, float))
             Sampling range ``((x_min, x_max), (y_min, y_max))`` for initial guesses.
+        fes_grid : numpy.ndarray, optional
+            Precomputed 2-D FES grid used to seed BFGS starting points.
+        x_grid : numpy.ndarray, optional
+            2-D X coordinate meshgrid matching ``fes_grid``.
+        y_grid : numpy.ndarray, optional
+            2-D Y coordinate meshgrid matching ``fes_grid``.
 
         Returns
         -------
@@ -275,21 +372,72 @@ class MSMPlotter(TimeseriesSimplePlotter):
                 pt = ((pt + np.pi) % (2.0 * np.pi)) - np.pi
             return float(-kde.score_samples(pt.reshape(1, -1))[0])
 
+        h = max(1e-4, 1e-2 * float(self.kde_sigma))
+
+        def _has_positive_curvature(pt: np.ndarray, f0: float) -> bool:
+            if not np.isfinite(f0):
+                return False
+            f_px = objective(pt + np.array([h, 0.0]))
+            f_mx = objective(pt + np.array([-h, 0.0]))
+            f_py = objective(pt + np.array([0.0, h]))
+            f_my = objective(pt + np.array([0.0, -h]))
+            if not all(np.isfinite(v) for v in (f_px, f_mx, f_py, f_my)):
+                return False
+            if f0 > min(f_px, f_mx, f_py, f_my) + 1e-7:
+                return False
+            hxx = (f_px - 2.0 * f0 + f_mx) / (h**2)
+            hyy = (f_py - 2.0 * f0 + f_my) / (h**2)
+            if hxx <= 1e-6 or hyy <= 1e-6:
+                return False
+            f_pp = objective(pt + np.array([h, h]))
+            f_pm = objective(pt + np.array([h, -h]))
+            f_mp = objective(pt + np.array([-h, h]))
+            f_mm = objective(pt + np.array([-h, -h]))
+            if not all(np.isfinite(v) for v in (f_pp, f_pm, f_mp, f_mm)):
+                return False
+            hxy = (f_pp - f_pm - f_mp + f_mm) / (4.0 * h**2)
+            return (hxx * hyy - hxy**2) > 1e-12
+
         (x_min, x_max), (y_min, y_max) = bounds
         rng = np.random.default_rng(self.random_seed)
-        raw_points: List[np.ndarray] = []
-        for _ in range(int(self.n_BFGS_runs)):
-            x0 = np.array([
-                rng.uniform(x_min, x_max),
-                rng.uniform(y_min, y_max),
-            ])
-            res = minimize(objective, x0, method="BFGS")
-            if res.success:
-                pt = res.x
-                if self.periodic:
-                    pt = ((pt + np.pi) % (2.0 * np.pi)) - np.pi
-                raw_points.append(pt)
+        n_runs = max(0, int(self.n_BFGS_runs))
 
+        seeds: List[np.ndarray] = []
+        if fes_grid is not None and x_grid is not None and y_grid is not None:
+            grid_seeds = self._extract_grid_local_minima(
+                fes_grid, x_grid, y_grid, periodic=bool(self.periodic)
+            )
+            seeds.extend(grid_seeds[:n_runs])
+        n_rand = max(0, n_runs - len(seeds))
+        for _ in range(n_rand):
+            seeds.append(
+                np.array(
+                    [rng.uniform(x_min, x_max), rng.uniform(y_min, y_max)],
+                    dtype=np.float64,
+                )
+            )
+
+        raw_candidates: List[Tuple[np.ndarray, float]] = []
+        for x0 in seeds:
+            res = minimize(objective, x0, method="BFGS")
+            pt = np.asarray(res.x, dtype=np.float64)
+            if self.periodic:
+                pt = ((pt + np.pi) % (2.0 * np.pi)) - np.pi
+            f0 = objective(pt)
+            if not np.isfinite(f0):
+                continue
+            if res.success or (np.linalg.norm(res.jac) < 1e-3 if res.jac is not None else False):
+                if _has_positive_curvature(pt, f0):
+                    raw_candidates.append((pt, f0))
+
+        if not raw_candidates:
+            return np.empty((0, 2), dtype=np.float64), np.empty((0,), dtype=np.float64)
+
+        best_obj = min(val for _, val in raw_candidates)
+        # Reject negligible-density plateaus (< exp(-30) ~ 1e-13 of peak density)
+        raw_points = [
+            pt for pt, val in raw_candidates if val <= best_obj + 30.0
+        ]
         if not raw_points:
             return np.empty((0, 2), dtype=np.float64), np.empty((0,), dtype=np.float64)
 
@@ -322,31 +470,22 @@ class MSMPlotter(TimeseriesSimplePlotter):
         order = np.argsort(min_vals)
         return min_points[order], min_vals[order]
 
-    def _match_reference_minima(
+    def _match_reference_minima_detailed(
         self, minima_model: np.ndarray, minima_ref: np.ndarray
-    ) -> Tuple[np.ndarray, List[float], np.ndarray]:
+    ) -> Tuple[np.ndarray, List[float], np.ndarray, List[int]]:
         """
-        Match discovered model minima to reference minima via the Hungarian algorithm.
-
-        Parameters
-        ----------
-        minima_model : numpy.ndarray
-            Model-discovered minima of shape ``(N, 2)``.
-        minima_ref : numpy.ndarray
-            Reference minima of shape ``(M, 2)``.
+        Match discovered model minima to reference minima via the Hungarian
+        algorithm, sorted canonically by ``ref_indices``.
 
         Returns
         -------
-        tuple of (numpy.ndarray, list of float, numpy.ndarray)
-            - ``matched_minima``: Model minima within ``self.minima_tolerance`` of
-              their assigned reference minimum.
-            - ``correct_dists``: Distances for matched pairs within tolerance.
-            - ``all_dists``: Assigned pairwise distances for all Hungarian matches.
+        tuple of (numpy.ndarray, list of float, numpy.ndarray, list of int)
+            ``(matched_minima, correct_dists, all_dists, matched_model_indices)``.
         """
         n_model = len(minima_model)
         n_ref = len(minima_ref)
         if n_model == 0 or n_ref == 0:
-            return np.empty((0, 2)), [], np.empty((0,))
+            return np.empty((0, 2), dtype=np.float64), [], np.empty((0,), dtype=np.float64), []
 
         cost_matrix = np.zeros((n_model, n_ref), dtype=np.float64)
         for i in range(n_model):
@@ -361,15 +500,20 @@ class MSMPlotter(TimeseriesSimplePlotter):
                     )
 
         model_indices, ref_indices = linear_sum_assignment(cost_matrix)
+        ordered_pairs = sorted(
+            zip(model_indices, ref_indices), key=lambda pr: int(pr[1])
+        )
         matched_minima: List[np.ndarray] = []
+        matched_model_indices: List[int] = []
         correct_dists: List[float] = []
         dists: List[float] = []
         tol = float(self.minima_tolerance)
-        for m_idx, r_idx in zip(model_indices, ref_indices):
+        for m_idx, r_idx in ordered_pairs:
             dist = float(cost_matrix[m_idx, r_idx])
             dists.append(dist)
             if dist <= tol:
                 matched_minima.append(minima_model[m_idx])
+                matched_model_indices.append(int(m_idx))
                 correct_dists.append(dist)
 
         matched_arr = (
@@ -377,7 +521,39 @@ class MSMPlotter(TimeseriesSimplePlotter):
             if matched_minima
             else np.empty((0, 2), dtype=np.float64)
         )
-        return matched_arr, correct_dists, np.array(dists, dtype=np.float64)
+        return (
+            matched_arr,
+            correct_dists,
+            np.array(dists, dtype=np.float64),
+            matched_model_indices,
+        )
+
+    def _match_reference_minima(
+        self, minima_model: np.ndarray, minima_ref: np.ndarray
+    ) -> Tuple[np.ndarray, List[float], np.ndarray]:
+        """
+        Match discovered model minima to reference minima via the Hungarian algorithm,
+        returning matched minima sorted in ascending reference-minimum order.
+
+        Parameters
+        ----------
+        minima_model : numpy.ndarray
+            Model-discovered minima of shape ``(N, 2)``.
+        minima_ref : numpy.ndarray
+            Reference minima of shape ``(M, 2)``.
+
+        Returns
+        -------
+        tuple of (numpy.ndarray, list of float, numpy.ndarray)
+            - ``matched_minima``: Model minima within ``self.minima_tolerance`` of
+              their assigned reference minimum, ordered by reference index.
+            - ``correct_dists``: Distances for matched pairs within tolerance.
+            - ``all_dists``: Assigned pairwise distances for all Hungarian matches.
+        """
+        matched_arr, correct_dists, dists, _ = self._match_reference_minima_detailed(
+            minima_model, minima_ref
+        )
+        return matched_arr, correct_dists, dists
 
     def _resolve_msm_plot_specs(self) -> List[Dict[str, str]]:
         """
@@ -410,7 +586,9 @@ class MSMPlotter(TimeseriesSimplePlotter):
 
     @staticmethod
     def _compute_mfpt_from_counts(
-        transition_counts: np.ndarray, lag: int
+        transition_counts: np.ndarray,
+        lag: int,
+        reversible: bool = False,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """
         Compute row-normalized transition probability matrix and exact MFPT
@@ -427,6 +605,10 @@ class MSMPlotter(TimeseriesSimplePlotter):
             2-D count matrix of shape ``(K, K)``.
         lag : int
             Positive lag time in trajectory frames.
+        reversible : bool, default False
+            When ``True``, symmetrizes the count matrix as ``0.5 * (C + C.T)``
+            to enforce detailed balance before row normalization and MFPT
+            computation.
 
         Returns
         -------
@@ -438,6 +620,8 @@ class MSMPlotter(TimeseriesSimplePlotter):
             raise ValueError(f"'lag' must be a positive integer, got {lag}.")
 
         counts = np.asarray(transition_counts, dtype=np.float64)
+        if reversible:
+            counts = 0.5 * (counts + counts.T)
         n_states = counts.shape[0]
         raw_row_sums = counts.sum(axis=1)
         safe_sums = np.where(raw_row_sums > 0.0, raw_row_sums, 1.0)
@@ -531,9 +715,6 @@ class MSMPlotter(TimeseriesSimplePlotter):
         arr = np.asarray(traj_2d, dtype=np.float64)
         centers = np.asarray(msm_centers, dtype=np.float64)
 
-        if not self.periodic and arr.ndim == 2 and np.all(np.isfinite(arr)):
-            return compute_mfpt_matrix(arr, centers, lag=lag_time)
-
         if arr.ndim == 2:
             segments = [arr]
         elif arr.ndim == 3:
@@ -578,7 +759,9 @@ class MSMPlotter(TimeseriesSimplePlotter):
                 )
 
         transition_matrix, mfpt_matrix = self._compute_mfpt_from_counts(
-            transition_counts, lag=lag_time
+            transition_counts,
+            lag=lag_time,
+            reversible=bool(getattr(self, "reversible", True)),
         )
         return transition_counts, transition_matrix, mfpt_matrix
 
@@ -689,7 +872,12 @@ class MSMPlotter(TimeseriesSimplePlotter):
                 (float(np.min(y_finite)), float(np.max(y_finite))),
             )
         )
-        min_points, _ = self._find_kde_minima(kde, bounds)
+        xg = np.linspace(bounds[0][0], bounds[0][1], int(self.kde_bin_x))
+        yg = np.linspace(bounds[1][0], bounds[1][1], int(self.kde_bin_y))
+        x_grid, y_grid = np.meshgrid(xg, yg)
+        min_points, _ = self._find_kde_minima(
+            kde, bounds, fes_grid=fes, x_grid=x_grid, y_grid=y_grid
+        )
         self.log_info(f"Number of local minima found{tag_suffix}: {len(min_points)}")
         self.set_metric(f"n_minima_found{tag_suffix}", len(min_points))
         self._save_data(min_points, f"minima_positions{tag_suffix}")
@@ -722,15 +910,18 @@ class MSMPlotter(TimeseriesSimplePlotter):
         if self.ref_minima_array is not None:
             n_ref_comp = min(int(self.n_minima_compare), len(self.ref_minima_array))
             if len(min_points) > 0 and n_ref_comp > 0:
-                correct_minima, _, dists = self._match_reference_minima(
-                    minima_model=min_points,
-                    minima_ref=self.ref_minima_array[:n_ref_comp],
+                correct_minima, _, dists, matched_model_indices = (
+                    self._match_reference_minima_detailed(
+                        minima_model=min_points,
+                        minima_ref=self.ref_minima_array[:n_ref_comp],
+                    )
                 )
                 n_correct = len(correct_minima)
                 recall = float(n_correct) / float(n_ref_comp)
                 mean_dist = float(np.mean(dists)) if len(dists) > 0 else float("nan")
             else:
                 correct_minima = np.empty((0, 2), dtype=np.float64)
+                matched_model_indices = []
                 n_correct = 0
                 recall = 0.0
                 mean_dist = float("nan")
@@ -742,8 +933,20 @@ class MSMPlotter(TimeseriesSimplePlotter):
                 f"MSM minima matching{tag_suffix}: {n_correct}/{n_ref_comp} within "
                 f"{self.minima_tolerance} (mean dist={mean_dist:.4f})"
             )
-            if len(correct_minima) > 1:
-                msm_centers = correct_minima
+            # Place matched reference minima first in canonical ref_indices order
+            # while retaining any additional discovered metastable basins.
+            if len(correct_minima) > 0:
+                matched_set = set(matched_model_indices)
+                unmatched = [
+                    min_points[idx]
+                    for idx in range(len(min_points))
+                    if idx not in matched_set
+                ]
+                msm_centers = (
+                    np.vstack([correct_minima, np.asarray(unmatched, dtype=np.float64)])
+                    if unmatched
+                    else correct_minima
+                )
 
         if len(msm_centers) > 1:
             if x_raw.ndim == 2 and y_raw.shape == x_raw.shape:

@@ -1,5 +1,6 @@
 import copy
 import inspect
+import math
 import os
 import weakref
 from pathlib import Path
@@ -139,15 +140,17 @@ class AtomisticDarts(DartsTimeseriesDataset):
             chunk_len: Optional[int] = None
             cg_window: int = 1
             for proc in datareader.get_processors():
-                proc_id = getattr(proc, "_IDENTIFIER", "")
+                proc_id = str(getattr(proc, "_IDENTIFIER", "")).upper()
                 if proc_id == "CHUNK":
                     chunk_len = getattr(proc, "chunk_length", None) or getattr(
                         proc, "sequence_length", None
                     )
                 elif proc_id == "COARSE_GRAIN":
-                    cg_window = int(getattr(proc, "cg_window", 1) or 1)
+                    cg_window *= max(1, int(getattr(proc, "cg_window", 1) or 1))
             if chunk_len is not None and prepared_args.get("chunk_length") is None:
-                prepared_args["chunk_length"] = max(1, int(chunk_len) // cg_window)
+                prepared_args["chunk_length"] = max(
+                    1, math.ceil(int(chunk_len) / cg_window)
+                )
 
         return super()._prepare_dataset(prepared_args, datareader)
 
@@ -458,11 +461,35 @@ class AtomisticDarts(DartsTimeseriesDataset):
         """
         return get_model_dtype(model, default_dtype=self.dtype)
 
+    @staticmethod
+    def _get_model_device(model: nn.Module) -> torch.device:
+        """
+        Infer the device of ``model`` from its parameters or buffers.
+
+        Parameters
+        ----------
+        model : torch.nn.Module
+            PyTorch module to inspect.
+
+        Returns
+        -------
+        torch.device
+            Device of ``model`` (defaults to ``cpu`` if parameterless).
+        """
+        first_param = next(model.parameters(), None)
+        if first_param is not None:
+            return first_param.device
+        first_buf = next(model.buffers(), None)
+        if first_buf is not None:
+            return first_buf.device
+        return torch.device("cpu")
+
     def _encode_single_item(self, model: nn.Module, item: Any) -> torch.Tensor:
         """
         Encode a single frame's feature representation (tensor or PyG Data) into a 1-D tensor.
         """
         model_dtype = self._get_model_dtype(model)
+        model_device = self._get_model_device(model)
         features = item[0] if isinstance(item, tuple) else item
 
         if isinstance(features, np.ndarray):
@@ -471,7 +498,7 @@ class AtomisticDarts(DartsTimeseriesDataset):
         if isinstance(features, torch.Tensor):
             if features.is_floating_point() and features.dtype != model_dtype:
                 features = features.to(dtype=model_dtype)
-            batched = features.unsqueeze(0)
+            batched = features.unsqueeze(0).to(model_device)
             if getattr(self, "_use_get_latent", False):
                 try:
                     out = model.get_latent(batched)
@@ -486,12 +513,24 @@ class AtomisticDarts(DartsTimeseriesDataset):
                     out = model(batched.flatten(start_dim=1))
         else:
             # Graph / PyG Data object
+            feat_obj = features.clone() if hasattr(features, "clone") else features
+            if hasattr(feat_obj, "keys") and callable(feat_obj.keys):
+                for key in feat_obj.keys():
+                    val = feat_obj[key]
+                    if (
+                        isinstance(val, torch.Tensor)
+                        and val.is_floating_point()
+                        and val.dtype != model_dtype
+                    ):
+                        feat_obj[key] = val.to(dtype=model_dtype)
+            if hasattr(feat_obj, "to"):
+                feat_obj = feat_obj.to(model_device)
             if getattr(self, "_use_get_latent", False):
-                out = model.get_latent(features)
+                out = model.get_latent(feat_obj)
             elif hasattr(model, "_encode"):
-                out = model._encode(features)
+                out = model._encode(feat_obj)
             else:
-                out = model(features)
+                out = model(feat_obj)
 
         if isinstance(out, (tuple, list)):
             out = out[0]
@@ -689,10 +728,7 @@ class AtomisticDarts(DartsTimeseriesDataset):
         num_workers = max(0, int(getattr(self, "embed_num_workers", 4) or 0))
         target_device = self._resolve_embed_device()
 
-        first_param = next(model.parameters(), None)
-        orig_device = (
-            first_param.device if first_param is not None else torch.device("cpu")
-        )
+        orig_device = self._get_model_device(model)
 
         self.log_info(
             f"Embedding {n_frames} frames with {type(model).__name__} "
@@ -701,15 +737,23 @@ class AtomisticDarts(DartsTimeseriesDataset):
 
         # Avoid mutating a shared cached model's device in-place via .to().
         if target_device != orig_device:
-            try:
-                exec_model = copy.deepcopy(model).to(target_device)
-            except Exception:
+            if isinstance(model, torch.jit.ScriptModule):
                 self.log_warn(
-                    f"Could not deepcopy {type(model).__name__} for device={target_device}; "
+                    f"TorchScript module {type(model).__name__} does not support deepcopy; "
                     f"embedding on original device ({orig_device}) instead."
                 )
                 exec_model = model
                 target_device = orig_device
+            else:
+                try:
+                    exec_model = copy.deepcopy(model).to(target_device)
+                except Exception:
+                    self.log_warn(
+                        f"Could not deepcopy {type(model).__name__} for device={target_device}; "
+                        f"embedding on original device ({orig_device}) instead."
+                    )
+                    exec_model = model
+                    target_device = orig_device
         else:
             exec_model = model
 

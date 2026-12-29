@@ -1,8 +1,9 @@
 import math
 import random
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+import torch
 from collective_encoder.datamodules.coordinates import CoordinatesDataModule
 
 from surrogate_dynamics.datamodules.timeseries.base import BaseTimeseriesDataModule
@@ -74,6 +75,215 @@ class AtomisticTrajectoryDataModule(CoordinatesDataModule, BaseTimeseriesDataMod
         """
         return self._resolve_prediction_length()
 
+    def _get_chunk_lengths_for_reader(self, dr: Any) -> Tuple[int, int]:
+        """
+        Return ``(raw_chunk_len, effective_chunk_len)`` for a trajectory datareader.
+
+        Accounts for ``CHUNK`` and ``COARSE_GRAIN`` processors using
+        ``math.ceil(raw_chunk_len / cg_window)`` to match
+        :class:`~collective_encoder.datareaders.processors.coarse_grain.CoarseGrainProcessor`.
+
+        Parameters
+        ----------
+        dr : Any
+            Trajectory datareader instance (or ``None``).
+
+        Returns
+        -------
+        tuple of (int, int)
+            ``(raw_chunk_len, effective_chunk_len)`` before and after coarse-graining.
+        """
+        raw_len = max(1, int(getattr(self, "sequence_length", 1) or 1))
+        cg_window = 1
+        if dr is not None and hasattr(dr, "get_processors"):
+            for proc in dr.get_processors():
+                pid = str(getattr(proc, "_IDENTIFIER", "")).upper()
+                if pid == "CHUNK":
+                    clen = getattr(proc, "chunk_length", None) or getattr(
+                        proc, "sequence_length", None
+                    )
+                    if clen is not None:
+                        raw_len = max(1, int(clen))
+                elif pid == "COARSE_GRAIN":
+                    cg = getattr(proc, "cg_window", None)
+                    if cg is not None:
+                        cg_window *= max(1, int(cg))
+        eff_len = max(1, math.ceil(raw_len / cg_window))
+        return raw_len, eff_len
+
+    def _get_complete_chunk_slices_for_reader(
+        self,
+        dr: Any,
+        split_idx: int,
+        n_frames: int,
+        reader_label: str = "",
+    ) -> List[Tuple[int, int]]:
+        """
+        Return ``(start, end)`` index slices for every complete, uncorrupted chunk
+        produced by ``dr`` for ``split_idx``.
+
+        Respects ``COARSE_GRAIN`` effective chunk lengths and drops incomplete
+        chunks when individual frames were skipped or filtered (including when
+        both ``COARSE_GRAIN`` and ``FILTER`` are active) so subsequent chunks
+        never drift across sequence boundaries.
+
+        Parameters
+        ----------
+        dr : Any
+            Trajectory datareader instance.
+        split_idx : int
+            Zero-based split index (0=train, 1=val, 2=test, 3=predict).
+        n_frames : int
+            Total number of surviving frames read for this split.
+        reader_label : str, optional
+            Human-readable prefix for warning messages (e.g., ``"species 0"``).
+
+        Returns
+        -------
+        list of tuple of (int, int)
+            Contiguous ``(start, end)`` slices of length ``eff_len`` each.
+        """
+        _, eff_len = self._get_chunk_lengths_for_reader(dr)
+        if n_frames < eff_len:
+            if n_frames > 0:
+                tag = f" for {reader_label}" if reader_label else ""
+                self.log_warn(
+                    f"Dropping incomplete split {split_idx}{tag} "
+                    f"(retained {n_frames}/{eff_len} frames after filtering/skipping).",
+                    once=True,
+                )
+            return []
+
+        split_positions = getattr(dr, "last_split_frame_positions", None)
+        if (
+            split_positions is not None
+            and split_idx < len(split_positions)
+            and len(split_positions[split_idx]) == n_frames
+        ):
+            pos_arr = np.asarray(split_positions[split_idx], dtype=int)
+            # Detect whether any frames were dropped relative to contiguous chunk blocks
+            if n_frames > 0 and (
+                n_frames % eff_len != 0
+                or not np.array_equal(pos_arr, np.arange(n_frames, dtype=int))
+            ):
+                slices: List[Tuple[int, int]] = []
+                idx = 0
+                while idx < n_frames:
+                    chunk_id = int(pos_arr[idx]) // eff_len
+                    j = idx + 1
+                    while j < n_frames and int(pos_arr[j]) // eff_len == chunk_id:
+                        j += 1
+                    if j - idx == eff_len:
+                        slices.append((idx, j))
+                    else:
+                        tag = f" for {reader_label}" if reader_label else ""
+                        self.log_warn(
+                            f"Dropping incomplete chunk {chunk_id}{tag} "
+                            f"(retained {j - idx}/{eff_len} frames after filtering/skipping).",
+                            once=True,
+                        )
+                    idx = j
+                return slices
+
+        if n_frames % eff_len != 0:
+            tag = f"{reader_label} " if reader_label else ""
+            self.log_warn(
+                f"{tag}split {split_idx} has {n_frames} frames, which is not "
+                f"divisible by effective chunk length {eff_len}; truncating trailing "
+                f"{n_frames % eff_len} frame(s)."
+            )
+        n_chunks = n_frames // eff_len
+        return [(c * eff_len, (c + 1) * eff_len) for c in range(n_chunks)]
+
+    @staticmethod
+    def _slice_split_labels(
+        split_labels: Any, keep_indices: List[int], n_frames: int
+    ) -> Any:
+        """
+        Subset per-frame split labels to ``keep_indices``, preserving container type.
+
+        Parameters
+        ----------
+        split_labels : Any
+            Split labels returned by ``datareader.read`` (dict, tensor, ndarray,
+            list, or ``None``).
+        keep_indices : list of int
+            Surviving frame indices belonging to complete chunks.
+        n_frames : int
+            Original number of frames in the split before dropping incomplete chunks.
+
+        Returns
+        -------
+        Any
+            Filtered labels with the same structure as ``split_labels``.
+        """
+        if split_labels is None:
+            return None
+        if isinstance(split_labels, dict):
+            out: Dict[str, Any] = {}
+            for k, v in split_labels.items():
+                if isinstance(v, torch.Tensor):
+                    out[k] = (
+                        v[torch.as_tensor(keep_indices, dtype=torch.long)]
+                        if keep_indices
+                        else v[:0]
+                    )
+                elif isinstance(v, np.ndarray):
+                    out[k] = v[keep_indices] if keep_indices else v[:0]
+                elif isinstance(v, list) and len(v) == n_frames:
+                    out[k] = [v[idx] for idx in keep_indices]
+                else:
+                    out[k] = v
+            return out
+        if isinstance(split_labels, torch.Tensor):
+            return (
+                split_labels[torch.as_tensor(keep_indices, dtype=torch.long)]
+                if keep_indices
+                else split_labels[:0]
+            )
+        if isinstance(split_labels, np.ndarray):
+            return split_labels[keep_indices] if keep_indices else split_labels[:0]
+        if isinstance(split_labels, list):
+            if len(split_labels) == n_frames:
+                return [split_labels[idx] for idx in keep_indices]
+            return split_labels
+        return split_labels
+
+    @staticmethod
+    def _detect_cg_window(processors: List[Dict[str, Any]]) -> int:
+        """
+        Compute the combined coarse-graining window factor from ``COARSE_GRAIN``
+        processor specifications in ``processors``.
+
+        Parameters
+        ----------
+        processors : list of dict
+            Processor specification dictionaries containing ``"type"`` and ``"args"``.
+
+        Returns
+        -------
+        int
+            Product of ``cg_window`` values across all ``COARSE_GRAIN``
+            processors (``1`` when none are present).
+
+        Raises
+        ------
+        ValueError
+            If a ``COARSE_GRAIN`` processor specifies ``cg_window < 1``.
+        """
+        cg_window = 1
+        for proc in processors:
+            if str(proc.get("type", "")).upper() == "COARSE_GRAIN":
+                raw_cg = (proc.get("args") or {}).get("cg_window", 1)
+                if raw_cg is not None:
+                    cg_val = int(raw_cg)
+                    if cg_val < 1:
+                        raise ValueError(
+                            f"'cg_window' in COARSE_GRAIN processor must be >= 1, got {raw_cg!r}."
+                        )
+                    cg_window *= cg_val
+        return cg_window
+
     def _get_chunk_frame_span(self) -> int:
         """
         Return the number of raw trajectory frames spanned by each chunk start index.
@@ -83,14 +293,8 @@ class AtomisticTrajectoryDataModule(CoordinatesDataModule, BaseTimeseriesDataMod
         int
             Chunk span in raw frames (at least ``1``).
         """
-        dr = getattr(self, "datareader", None)
-        if dr is not None and hasattr(dr, "get_processors"):
-            for proc in dr.get_processors():
-                if getattr(proc, "_IDENTIFIER", "").upper() == "CHUNK":
-                    clen = getattr(proc, "chunk_length", None)
-                    if clen is not None:
-                        return max(1, int(clen))
-        return max(1, int(getattr(self, "sequence_length", 1) or 1))
+        raw_len, _ = self._get_chunk_lengths_for_reader(getattr(self, "datareader", None))
+        return raw_len
 
     def _calculate_non_leaking_split_indices(
         self, shuffle_within_split: bool
@@ -198,7 +402,8 @@ class AtomisticTrajectoryDataModule(CoordinatesDataModule, BaseTimeseriesDataMod
     def _inject_chunk_processor(self) -> None:
         """
         Ensure ``self.datareader_args['processors']`` includes a sequence-expanding
-        processor configured with ``self.sequence_length``.
+        ``CHUNK`` processor configured for ``self.sequence_length`` (scaled by
+        ``cg_window`` when ``COARSE_GRAIN`` is present).
         """
         self.datareader_args = (self.datareader_args or {}).copy()
         raw_processors = self.datareader_args.get("processors") or []
@@ -210,16 +415,27 @@ class AtomisticTrajectoryDataModule(CoordinatesDataModule, BaseTimeseriesDataMod
             for p in raw_processors
         ]
 
+        cg_window = self._detect_cg_window(processors)
+        required_raw_chunk_len = int(self.sequence_length) * cg_window
+
         injected = False
         for proc in processors:
             if str(proc.get("type", "")).upper() == "CHUNK":
                 existing_len = proc["args"].get("chunk_length")
-                if existing_len is not None and int(existing_len) != int(self.sequence_length):
+                if existing_len is None:
+                    existing_len = proc["args"].get("sequence_length")
+                if (
+                    existing_len is not None
+                    and int(existing_len) != required_raw_chunk_len
+                ):
                     self.raise_error(
                         f"Processor 'CHUNK' has chunk_length={existing_len}, "
-                        f"which conflicts with DataModule sequence_length={self.sequence_length}."
+                        f"which conflicts with required raw chunk length "
+                        f"{required_raw_chunk_len} "
+                        f"(sequence_length={self.sequence_length}, "
+                        f"cg_window={cg_window})."
                     )
-                proc["args"]["chunk_length"] = self.sequence_length
+                proc["args"]["chunk_length"] = required_raw_chunk_len
                 injected = True
                 break
 
@@ -228,7 +444,7 @@ class AtomisticTrajectoryDataModule(CoordinatesDataModule, BaseTimeseriesDataMod
                 0,
                 {
                     "type": "CHUNK",
-                    "args": {"chunk_length": self.sequence_length},
+                    "args": {"chunk_length": required_raw_chunk_len},
                 },
             )
 
@@ -243,7 +459,75 @@ class AtomisticTrajectoryDataModule(CoordinatesDataModule, BaseTimeseriesDataMod
         self._inject_chunk_processor()
         super()._initialize_datareader()
 
+    def _filter_incomplete_chunks_from_splits(
+        self, trajs: Any, labels: Any
+    ) -> Tuple[List[Any], List[Any]]:
+        """
+        Drop incomplete chunks from every split returned by ``self.datareader.read``
+        (e.g., when ``FilterProcessor`` or frame read errors drop individual frames)
+        so every split passed to ``AtomisticDarts`` contains only intact sequences.
+        """
+        dr = self.datareader
+        filtered_trajs = list(trajs)
+        filtered_labels = list(labels)
+        split_positions = getattr(dr, "last_split_frame_positions", None)
+        split_segments = getattr(dr, "last_split_segment_ids", None)
+
+        for split_idx in range(len(filtered_trajs)):
+            split_structs = filtered_trajs[split_idx]
+            n_frames = len(split_structs)
+            if n_frames == 0:
+                continue
+            slices = self._get_complete_chunk_slices_for_reader(
+                dr, split_idx, n_frames
+            )
+            keep_indices = [idx for s, e in slices for idx in range(s, e)]
+            if len(keep_indices) == n_frames and keep_indices == list(range(n_frames)):
+                continue
+
+            filtered_trajs[split_idx] = [split_structs[idx] for idx in keep_indices]
+            filtered_labels[split_idx] = self._slice_split_labels(
+                filtered_labels[split_idx], keep_indices, n_frames
+            )
+            if (
+                split_positions is not None
+                and split_idx < len(split_positions)
+                and len(split_positions[split_idx]) == n_frames
+            ):
+                pos_arr = np.asarray(split_positions[split_idx], dtype=int)
+                split_positions[split_idx] = pos_arr[keep_indices]
+            if (
+                split_segments is not None
+                and split_idx < len(split_segments)
+                and len(split_segments[split_idx]) == n_frames
+            ):
+                seg_arr = np.asarray(split_segments[split_idx], dtype=int)
+                split_segments[split_idx] = seg_arr[keep_indices]
+
+        return filtered_trajs, filtered_labels
+
     def _create_datasets(self) -> None:
-        """Create split datasets and deduplicate shared embedding models."""
-        super()._create_datasets()
+        """
+        Create split datasets while dropping incomplete chunks and deduplicating
+        shared embedding models.
+        """
+        dr = getattr(self, "datareader", None)
+        if dr is not None and hasattr(dr, "read"):
+            had_inst_read = "read" in dr.__dict__
+            orig_read = dr.read
+
+            def _filtered_read(*args: Any, **kwargs: Any) -> Tuple[List[Any], List[Any]]:
+                raw_trajs, raw_labels = orig_read(*args, **kwargs)
+                return self._filter_incomplete_chunks_from_splits(raw_trajs, raw_labels)
+
+            dr.read = _filtered_read
+            try:
+                super()._create_datasets()
+            finally:
+                if had_inst_read:
+                    dr.read = orig_read
+                else:
+                    dr.__dict__.pop("read", None)
+        else:
+            super()._create_datasets()
         self._deduplicate_embedding_models()

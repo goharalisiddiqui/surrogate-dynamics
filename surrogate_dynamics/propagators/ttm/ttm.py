@@ -177,6 +177,10 @@ class TinyTimeMixer(AutoregressivePropagatorBase):
             self.norm_error()
 
         self.context_length = int(self.context_length)
+        if self.context_length < 2:
+            self.raise_error(
+                f"TinyTimeMixer requires context_length >= 2, got {self.context_length}."
+            )
         self.prediction_length = int(self.prediction_length)
         self.target_dim = int(self.target_dim or 1)
 
@@ -338,6 +342,7 @@ class TinyTimeMixer(AutoregressivePropagatorBase):
             need_new_head = bool(self.replace_head) or (
                 self.prediction_length > pretrained_pred
             )
+            self._has_new_head = bool(need_new_head)
             if not need_new_head and self.prediction_length <= pretrained_pred:
                 overrides["prediction_filter_length"] = int(self.prediction_length)
             else:
@@ -374,13 +379,10 @@ class TinyTimeMixer(AutoregressivePropagatorBase):
         else:
             self._has_new_mix_channel = False
             self._has_new_multi_quantile_head = False
+            self._has_new_head = False
             # Initialize from scratch for exact (context_length, prediction_length)
-            # Ensure patch_length < context_length whenever context_length > 1
-            default_patch_len = (
-                min(8, max(1, self.context_length // 2))
-                if self.context_length > 1
-                else 1
-            )
+            # Ensure patch_length < context_length (context_length >= 2)
+            default_patch_len = min(8, max(1, self.context_length // 2))
             patch_len = int(
                 self.patch_length
                 if self.patch_length is not None
@@ -480,7 +482,8 @@ class TinyTimeMixer(AutoregressivePropagatorBase):
             else:
                 trainable_list = list(raw_trainable)
 
-            # Keep newly initialized MultiQuantileHead and mix_channel layers trainable
+            # Keep newly initialized MultiQuantileHead, mix_channel layers, and
+            # replaced forecast heads trainable under LoRA
             if (
                 getattr(self.propagator, "multi_quantile_head_block", None) is not None
                 and "multi_quantile_head_block" not in trainable_list
@@ -491,6 +494,11 @@ class TinyTimeMixer(AutoregressivePropagatorBase):
                 and "channel_feature_mixer" not in trainable_list
             ):
                 trainable_list.append("channel_feature_mixer")
+            if (
+                getattr(self, "_has_new_head", False)
+                and "head" not in trainable_list
+            ):
+                trainable_list.append("head")
 
             summary = apply_lora_to_module(
                 self.propagator,
@@ -501,12 +509,23 @@ class TinyTimeMixer(AutoregressivePropagatorBase):
                 trainable_modules=trainable_list if trainable_list else None,
             )
 
+            recount = False
             # Ensure newly initialized channel_feature_mixer base weights are also unfrozen
             if getattr(self, "_has_new_mix_channel", False):
                 for name, mod in self.propagator.named_modules():
                     if name.endswith("channel_feature_mixer"):
                         for p in mod.parameters():
                             p.requires_grad = True
+                recount = True
+            # Ensure freshly initialized forecast head weights remain trainable
+            if getattr(self, "_has_new_head", False) and getattr(
+                self.propagator, "head", None
+            ) is not None:
+                for p in self.propagator.head.parameters():
+                    p.requires_grad = True
+                recount = True
+
+            if recount:
                 trainable_params = sum(
                     p.numel()
                     for p in self.propagator.parameters()

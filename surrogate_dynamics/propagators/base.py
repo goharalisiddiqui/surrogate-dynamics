@@ -1,3 +1,4 @@
+import inspect
 import sys
 from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
@@ -34,6 +35,7 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
 
     _AUTOREGRESSIVE_TYPES = ("autoregressive", "autoregressive_rollout", "rollout")
     _TEACHER_FORCED_TYPES = ("teacher_forced", "teacher-forced", "teacher")
+    _SUPPORTS_MULTI_CHUNK: bool = False
 
     _OPTIONAL_ARGS = CENetBase._OPTIONAL_ARGS.copy()
     _OPTIONAL_ARGS.update(
@@ -340,12 +342,23 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
             noise_type = inf.get("noise_type")
             noise_args = inf.get("noise_args")
             if noise_type is not None or noise_args is not None:
-                try:
-                    return self.likelihood.sample(
-                        raw, noise_type=noise_type, noise_args=noise_args
-                    )
-                except TypeError:
-                    pass
+                sig = inspect.signature(self.likelihood.sample)
+                params = sig.parameters
+                accepts_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in params.values()
+                )
+                extra_kwargs: Dict[str, Any] = {}
+                if noise_type is not None and (
+                    accepts_var_kw or "noise_type" in params
+                ):
+                    extra_kwargs["noise_type"] = noise_type
+                if noise_args is not None and (
+                    accepts_var_kw or "noise_args" in params
+                ):
+                    extra_kwargs["noise_args"] = noise_args
+                if extra_kwargs:
+                    return self.likelihood.sample(raw, **extra_kwargs)
             return self.likelihood.sample(raw)
         return self._default_point_prediction(raw)
 
@@ -487,6 +500,26 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
                 self.raise_error(
                     f"DataModule prediction_length ({dm_pred_len}) does not match "
                     f"model prediction_length ({model_pred_len}) during '{stage}'."
+                )
+            dm_seq_len = (
+                dm.get_sequence_length()
+                if hasattr(dm, "get_sequence_length")
+                else None
+            )
+            n_seq = int(getattr(dm, "n_seq_per_sample", 1) or 1)
+            if dm_seq_len is not None and dm_context_len is not None:
+                future_window_length = int(dm_seq_len) - int(dm_context_len)
+            else:
+                future_window_length = int(dm_pred_len) * n_seq
+            if (
+                not getattr(self, "_SUPPORTS_MULTI_CHUNK", False)
+                and future_window_length != model_pred_len
+            ):
+                self.raise_error(
+                    f"{type(self).__name__} does not support multi-chunk windows "
+                    f"(DataModule future_window_length={future_window_length}, "
+                    f"n_seq_per_sample={n_seq}, model prediction_length={model_pred_len}) "
+                    f"during '{stage}'. Set n_seq_per_sample=1 or use DartsForecastingModel."
                 )
 
     def on_validation_epoch_start(self) -> None:
@@ -633,11 +666,15 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
         pred_steps: int,
         n_labels: int,
         dict_label_slices: Optional[Dict[str, Tuple[int, int]]] = None,
+        total_seq_len: Optional[int] = None,
+        preserve_sequence_dim: bool = False,
     ) -> Any:
         """
-        Slice and flatten future-horizon labels from sequence-shaped tensors or
-        multi-column label dictionaries into frame-level tensors aligned with
-        flattened ``(batch_size * pred_steps, ...)`` predictions.
+        Slice and optionally flatten future-horizon labels from sequence-shaped
+        tensors or multi-column label dictionaries into frame-level tensors aligned
+        with ``(batch_size * pred_steps, ...)`` (or unflattened
+        ``(batch_size, pred_steps, ...)`` when ``preserve_sequence_dim=True``)
+        predictions.
 
         When ``dict_label_slices`` is provided (e.g., from :class:`AtomisticDarts`
         with ``TOPOLOGY`` labels) and ``labels`` is a flattened tensor whose per-frame
@@ -658,13 +695,29 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
         dict_label_slices : dict of str to tuple of (int, int), optional
             Optional per-key column slices for flattened multi-column dictionary
             labels.
+        total_seq_len : int, optional
+            Full sample sequence length from the DataModule (e.g.,
+            ``context_len + prediction_length * n_seq_per_sample``), used when
+            flattened labels span more steps than ``context_len + pred_steps``.
+        preserve_sequence_dim : bool, default False
+            If ``True``, keep the leading ``(batch_size, pred_steps, ...)``
+            sequence axes instead of flattening into ``(batch_size * pred_steps, ...)``.
 
         Returns
         -------
         Any
-            Frame-aligned labels as a tensor or dictionary keyed by label name.
+            Aligned future labels as a tensor or dictionary keyed by label name.
         """
         seq_len = int(context_len + pred_steps)
+        full_seq_len = (
+            int(total_seq_len)
+            if (total_seq_len is not None and int(total_seq_len) >= seq_len)
+            else seq_len
+        )
+        cand_seq_lens: List[int] = []
+        for s_len in (full_seq_len, seq_len):
+            if s_len > 0 and s_len not in cand_seq_lens:
+                cand_seq_lens.append(s_len)
 
         if isinstance(labels, dict):
             formatted: Dict[Any, Any] = {}
@@ -674,25 +727,52 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
                     continue
                 if val.ndim == 3 and val.shape[1] >= seq_len:
                     fut = val[:, context_len:seq_len, :]
-                    formatted[key] = fut.reshape(-1, val.shape[-1])
-                elif val.ndim == 2 and seq_len > 0 and val.shape[1] == seq_len:
-                    fut = val[:, context_len:seq_len]
-                    formatted[key] = fut.reshape(-1)
-                elif val.ndim == 2 and seq_len > 0 and val.shape[1] % seq_len == 0:
-                    width = val.shape[1] // seq_len
-                    fut = val.reshape(val.shape[0], seq_len, width)[
-                        :, context_len:seq_len, :
-                    ]
-                    formatted[key] = fut.reshape(-1, width)
-                elif val.ndim == 2 and pred_steps > 0 and val.shape[1] == pred_steps:
-                    formatted[key] = val.reshape(-1)
-                elif (
-                    val.ndim == 2
-                    and pred_steps > 0
-                    and val.shape[1] % pred_steps == 0
-                ):
-                    width = val.shape[1] // pred_steps
-                    formatted[key] = val.reshape(-1, width)
+                    formatted[key] = (
+                        fut if preserve_sequence_dim else fut.reshape(-1, val.shape[-1])
+                    )
+                elif val.ndim == 3 and pred_steps > 0 and val.shape[1] == pred_steps:
+                    formatted[key] = (
+                        val if preserve_sequence_dim else val.reshape(-1, val.shape[-1])
+                    )
+                elif val.ndim == 2:
+                    matched = False
+                    for cand_seq in cand_seq_lens:
+                        if val.shape[1] == cand_seq:
+                            fut = val[:, context_len:seq_len]
+                            formatted[key] = (
+                                fut if preserve_sequence_dim else fut.reshape(-1)
+                            )
+                            matched = True
+                            break
+                    if not matched:
+                        for cand_seq in cand_seq_lens:
+                            if val.shape[1] % cand_seq == 0:
+                                width = val.shape[1] // cand_seq
+                                fut = val.reshape(val.shape[0], cand_seq, width)[
+                                    :, context_len:seq_len, :
+                                ]
+                                formatted[key] = (
+                                    fut
+                                    if preserve_sequence_dim
+                                    else fut.reshape(-1, width)
+                                )
+                                matched = True
+                                break
+                    if not matched:
+                        if pred_steps > 0 and val.shape[1] == pred_steps:
+                            formatted[key] = (
+                                val if preserve_sequence_dim else val.reshape(-1)
+                            )
+                        elif pred_steps > 0 and val.shape[1] % pred_steps == 0:
+                            width = val.shape[1] // pred_steps
+                            fut = val.reshape(val.shape[0], pred_steps, width)
+                            formatted[key] = (
+                                fut
+                                if preserve_sequence_dim
+                                else fut.reshape(-1, width)
+                            )
+                        else:
+                            formatted[key] = val
                 else:
                     formatted[key] = val
             return formatted
@@ -701,33 +781,61 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
             total_width = max(int(end) for _, end in dict_label_slices.values())
             if total_width > 0:
                 batch_size = labels.shape[0]
+                fut_3d: Optional[torch.Tensor] = None
                 fut_2d: Optional[torch.Tensor] = None
                 if (
                     labels.ndim == 3
                     and labels.shape[1] >= seq_len
                     and labels.shape[-1] == total_width
                 ):
-                    fut_2d = labels[:, context_len:seq_len, :].reshape(-1, total_width)
+                    fut_3d = labels[:, context_len:seq_len, :]
                 elif (
-                    labels.ndim == 2
-                    and seq_len > 0
-                    and labels.shape[1] == seq_len * total_width
-                ):
-                    labels_3d = labels.reshape(batch_size, seq_len, total_width)
-                    fut_2d = labels_3d[:, context_len:seq_len, :].reshape(
-                        -1, total_width
-                    )
-                elif (
-                    labels.ndim == 2
+                    labels.ndim == 3
                     and pred_steps > 0
-                    and labels.shape[1] == pred_steps * total_width
+                    and labels.shape[1] == pred_steps
+                    and labels.shape[-1] == total_width
                 ):
-                    fut_2d = labels.reshape(-1, total_width)
-                elif labels.ndim == 2 and labels.shape[1] == total_width:
-                    fut_2d = labels
+                    fut_3d = labels
+                elif labels.ndim == 2:
+                    for cand_seq in cand_seq_lens:
+                        if labels.shape[1] == cand_seq * total_width:
+                            labels_3d = labels.reshape(
+                                batch_size, cand_seq, total_width
+                            )
+                            fut_3d = labels_3d[:, context_len:seq_len, :]
+                            break
+                    if fut_3d is None:
+                        if (
+                            pred_steps > 0
+                            and labels.shape[1] == pred_steps * total_width
+                        ):
+                            fut_3d = labels.reshape(
+                                batch_size, pred_steps, total_width
+                            )
+                        elif labels.shape[1] == total_width:
+                            fut_2d = labels
+
+                if fut_3d is not None:
+                    unflattened: Dict[str, torch.Tensor] = {}
+                    if preserve_sequence_dim:
+                        for key, (start, end) in dict_label_slices.items():
+                            s_idx, e_idx = int(start), int(end)
+                            if e_idx - s_idx == 1:
+                                unflattened[str(key)] = fut_3d[:, :, s_idx]
+                            else:
+                                unflattened[str(key)] = fut_3d[:, :, s_idx:e_idx]
+                    else:
+                        fut_flat = fut_3d.reshape(-1, total_width)
+                        for key, (start, end) in dict_label_slices.items():
+                            s_idx, e_idx = int(start), int(end)
+                            if e_idx - s_idx == 1:
+                                unflattened[str(key)] = fut_flat[:, s_idx]
+                            else:
+                                unflattened[str(key)] = fut_flat[:, s_idx:e_idx]
+                    return unflattened
 
                 if fut_2d is not None:
-                    unflattened: Dict[str, torch.Tensor] = {}
+                    unflattened = {}
                     for key, (start, end) in dict_label_slices.items():
                         s_idx, e_idx = int(start), int(end)
                         if e_idx - s_idx == 1:
@@ -740,13 +848,34 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
             batch_size = labels.shape[0]
             if labels.ndim == 3 and labels.shape[1] >= seq_len:
                 future_labels = labels[:, context_len:seq_len, :]
-                return future_labels.reshape(-1, future_labels.shape[-1])
-            if labels.ndim == 2 and labels.shape[1] == seq_len * n_labels:
-                labels_3d = labels.reshape(batch_size, seq_len, n_labels)
-                future_labels = labels_3d[:, context_len:seq_len, :]
-                return future_labels.reshape(-1, n_labels)
-            if labels.ndim == 2 and labels.shape[1] == pred_steps * n_labels:
-                return labels.reshape(-1, n_labels)
+                return (
+                    future_labels
+                    if preserve_sequence_dim
+                    else future_labels.reshape(-1, future_labels.shape[-1])
+                )
+            if labels.ndim == 3 and pred_steps > 0 and labels.shape[1] == pred_steps:
+                return (
+                    labels
+                    if preserve_sequence_dim
+                    else labels.reshape(-1, labels.shape[-1])
+                )
+            if labels.ndim == 2:
+                for cand_seq in cand_seq_lens:
+                    if labels.shape[1] == cand_seq * n_labels:
+                        labels_3d = labels.reshape(batch_size, cand_seq, n_labels)
+                        future_labels = labels_3d[:, context_len:seq_len, :]
+                        return (
+                            future_labels
+                            if preserve_sequence_dim
+                            else future_labels.reshape(-1, n_labels)
+                        )
+                if pred_steps > 0 and labels.shape[1] == pred_steps * n_labels:
+                    future_labels = labels.reshape(batch_size, pred_steps, n_labels)
+                    return (
+                        future_labels
+                        if preserve_sequence_dim
+                        else future_labels.reshape(-1, n_labels)
+                    )
         return labels
 
     def _plot_test_start(self) -> None:
@@ -823,9 +952,15 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
         datamodule: Any = None,
     ) -> None:
         """
-        Format sequence predictions, latents, and future horizon labels into 2-D
-        frame-level tensors with aligned row counts before forwarding to test
-        plotters.
+        Format sequence predictions, latents, and future horizon labels before
+        forwarding to test plotters.
+
+        By default, flattens 3-D ``(batch_size, pred_steps, D)`` tensors into
+        2-D frame-level ``(batch_size * pred_steps, D)`` tensors for backward
+        compatibility. Plotters that set ``_PRESERVE_SEQUENCE_DIM = True``
+        (such as ``TransferOperatorPlotter`` and ``MSMPlotter``) receive
+        unflattened 3-D tensors so transitions are never computed across
+        independent sequence boundaries.
 
         Parameters
         ----------
@@ -846,36 +981,140 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
         label_names = dm.get_label_names() if dm is not None else []
         n_labels = len(label_names)
         context_len = int(self.get_context_length())
+        is_seq_output = isinstance(output, torch.Tensor) and output.ndim == 3
+        batch_size = (
+            int(output.shape[0])
+            if is_seq_output
+            else (
+                int(latent.shape[0])
+                if isinstance(latent, torch.Tensor) and latent.ndim >= 1
+                else 0
+            )
+        )
         pred_steps = (
             int(output.shape[1])
-            if (isinstance(output, torch.Tensor) and output.ndim == 3)
+            if is_seq_output
             else int(self.get_prediction_length())
+        )
+        total_seq_len = (
+            dm.get_sequence_length()
+            if (dm is not None and hasattr(dm, "get_sequence_length"))
+            else None
         )
         dict_label_slices = self._resolve_dict_label_slices(dm)
 
-        labels = self._reshape_future_labels(
-            labels=labels,
-            context_len=context_len,
-            pred_steps=pred_steps,
-            n_labels=n_labels,
-            dict_label_slices=dict_label_slices,
-        )
+        raw_plot_meta = self._prepare_plot_meta(meta)
+        plot_meta = dict(raw_plot_meta) if isinstance(raw_plot_meta, dict) else {}
+        plot_meta["pred_steps"] = pred_steps
+        plot_meta["batch_size"] = batch_size
 
-        if isinstance(output, torch.Tensor) and output.ndim == 3:
-            output = output.reshape(-1, output.shape[-1])
+        latent_3d = latent
         if isinstance(latent, torch.Tensor) and latent.ndim == 3:
             if pred_steps > 0 and latent.shape[1] != pred_steps:
                 if latent.shape[1] > pred_steps:
-                    latent = latent[:, -pred_steps:, :]
+                    latent_3d = latent[:, -pred_steps:, :]
                 else:
                     pad_n = pred_steps - latent.shape[1]
-                    latent = torch.cat(
+                    latent_3d = torch.cat(
                         [latent, latent[:, -1:, :].expand(-1, pad_n, -1)], dim=1
                     )
-            latent = latent.reshape(-1, latent.shape[-1])
 
-        plot_meta = self._prepare_plot_meta(meta)
-        super()._plot_test_batch(inp, latent, output, labels, plot_meta, datamodule=dm)
+        active_plotters = list(getattr(self, "test_plotters", []))
+        has_preserve_plotters = any(
+            getattr(p, "_PRESERVE_SEQUENCE_DIM", False) for p in active_plotters
+        )
+        has_flat_plotters = any(
+            not getattr(p, "_PRESERVE_SEQUENCE_DIM", False) for p in active_plotters
+        )
+
+        if not has_preserve_plotters:
+            flat_labels = self._reshape_future_labels(
+                labels=labels,
+                context_len=context_len,
+                pred_steps=pred_steps,
+                n_labels=n_labels,
+                dict_label_slices=dict_label_slices,
+                total_seq_len=total_seq_len,
+                preserve_sequence_dim=False,
+            )
+            flat_output = (
+                output.reshape(-1, output.shape[-1]) if is_seq_output else output
+            )
+            flat_latent = (
+                latent_3d.reshape(-1, latent_3d.shape[-1])
+                if (isinstance(latent_3d, torch.Tensor) and latent_3d.ndim == 3)
+                else latent_3d
+            )
+            super()._plot_test_batch(
+                inp, flat_latent, flat_output, flat_labels, plot_meta, datamodule=dm
+            )
+            return
+
+        def _to_labels_dict(lbl: Any, preserve_seq: bool) -> Dict[str, Any]:
+            if isinstance(lbl, dict):
+                return lbl
+            if isinstance(lbl, torch.Tensor):
+                if preserve_seq and lbl.ndim == 3:
+                    if len(label_names) != lbl.shape[2]:
+                        self.raise_error(
+                            f"Number of label names ({len(label_names)}) "
+                            f"does not match number of label columns ({lbl.shape[2]})."
+                        )
+                    return {name: lbl[:, :, i] for i, name in enumerate(label_names)}
+                t = lbl.unsqueeze(1) if lbl.ndim == 1 else lbl
+                if len(label_names) != t.shape[1]:
+                    self.raise_error(
+                        f"Number of label names ({len(label_names)}) "
+                        f"does not match number of label columns ({t.shape[1]})."
+                    )
+                return {name: t[:, i] for i, name in enumerate(label_names)}
+            self.raise_error(f"Unexpected labels type: {type(lbl)}")
+
+        labels_3d_dict = _to_labels_dict(
+            self._reshape_future_labels(
+                labels=labels,
+                context_len=context_len,
+                pred_steps=pred_steps,
+                n_labels=n_labels,
+                dict_label_slices=dict_label_slices,
+                total_seq_len=total_seq_len,
+                preserve_sequence_dim=True,
+            ),
+            preserve_seq=True,
+        )
+
+        flat_output = None
+        flat_latent = None
+        labels_2d_dict: Optional[Dict[str, Any]] = None
+        if has_flat_plotters:
+            labels_2d_dict = _to_labels_dict(
+                self._reshape_future_labels(
+                    labels=labels,
+                    context_len=context_len,
+                    pred_steps=pred_steps,
+                    n_labels=n_labels,
+                    dict_label_slices=dict_label_slices,
+                    total_seq_len=total_seq_len,
+                    preserve_sequence_dim=False,
+                ),
+                preserve_seq=False,
+            )
+            flat_output = (
+                output.reshape(-1, output.shape[-1]) if is_seq_output else output
+            )
+            flat_latent = (
+                latent_3d.reshape(-1, latent_3d.shape[-1])
+                if (isinstance(latent_3d, torch.Tensor) and latent_3d.ndim == 3)
+                else latent_3d
+            )
+
+        for plotter in active_plotters:
+            if getattr(plotter, "_PRESERVE_SEQUENCE_DIM", False):
+                plotter.add_batch(inp, latent_3d, output, labels_3d_dict, plot_meta)
+            else:
+                plotter.add_batch(
+                    inp, flat_latent, flat_output, labels_2d_dict, plot_meta
+                )
 
     def _plot_test_finish(self) -> None:
         """Finalize test plotters and reset autoregressive rollout state."""
@@ -976,73 +1215,81 @@ class AutoregressivePropagatorBase(CENetBase, ABC):
         )
         warmup = warmup[:, -context_len:, :].to(device=device, dtype=target_dtype)
 
-        # Normalize context if normIn is enabled
-        cur_context = self.normalize(warmup)
+        was_training = self.training
+        self.eval()
+        try:
+            # Normalize context if normIn is enabled
+            cur_context = self.normalize(warmup)
 
-        collected_steps: List[torch.Tensor] = []
-        if include_warmup:
-            warmup_cpu = warmup.detach().cpu()
-            collected_steps.append(warmup_cpu)
-            if on_chunk is not None:
-                on_chunk(warmup)
-
-        if n_steps == 0:
+            collected_steps: List[torch.Tensor] = []
             if include_warmup:
-                return warmup.detach().cpu().squeeze(0)
-            return torch.empty(
-                (0, warmup.shape[-1]), dtype=warmup.dtype, device=torch.device("cpu")
-            )
+                warmup_cpu = warmup.detach().cpu()
+                collected_steps.append(warmup_cpu)
+                if on_chunk is not None:
+                    on_chunk(warmup)
 
-        total_generated = 0
-        use_pbar = (
-            bool(getattr(self, "verbose", True))
-            if show_progress is None
-            else bool(show_progress)
-        )
-
-        with tqdm(
-            total=int(n_steps),
-            desc="Autoregressive rollout",
-            unit="step",
-            disable=not use_pbar,
-            dynamic_ncols=True,
-            mininterval=1.0,
-            file=sys.stdout,
-        ) as pbar:
-            while total_generated < n_steps:
-                input_window = cur_context[:, -context_len:, :]
-                raw = self._rollout_step(input_window, **step_kwargs)
-                step_sample = self._sample_next(raw)
-
-                # Ensure 3D (batch, time, dim) and match context device/dtype
-                if step_sample.ndim == 2:
-                    step_sample = step_sample.unsqueeze(1)
-                if step_sample.shape[1] <= 0:
-                    self.raise_error(
-                        "Autoregressive rollout step produced 0 timesteps; "
-                        "verify prediction_length > 0."
-                    )
-                step_sample = step_sample.to(
-                    device=cur_context.device, dtype=cur_context.dtype
+            if n_steps == 0:
+                if include_warmup:
+                    return warmup.detach().cpu().squeeze(0)
+                return torch.empty(
+                    (0, warmup.shape[-1]),
+                    dtype=warmup.dtype,
+                    device=torch.device("cpu"),
                 )
 
-                # Slide normalized context window
-                cur_context = torch.cat([cur_context, step_sample], dim=1)[
-                    :, -context_len:, :
-                ]
+            total_generated = 0
+            use_pbar = (
+                bool(getattr(self, "verbose", True))
+                if show_progress is None
+                else bool(show_progress)
+            )
 
-                # Denormalize step for output
-                step_denorm = self.denormalize(step_sample)
+            with tqdm(
+                total=int(n_steps),
+                desc="Autoregressive rollout",
+                unit="step",
+                disable=not use_pbar,
+                dynamic_ncols=True,
+                mininterval=1.0,
+                file=sys.stdout,
+            ) as pbar:
+                while total_generated < n_steps:
+                    input_window = cur_context[:, -context_len:, :]
+                    raw = self._rollout_step(input_window, **step_kwargs)
+                    step_sample = self._sample_next(raw)
 
-                steps_to_take = min(step_denorm.shape[1], n_steps - total_generated)
-                step_chunk = step_denorm[:, :steps_to_take, :]
-                collected_steps.append(step_chunk.detach().cpu())
+                    # Ensure 3D (batch, time, dim) and match context device/dtype
+                    if step_sample.ndim == 2:
+                        step_sample = step_sample.unsqueeze(1)
+                    if step_sample.shape[1] <= 0:
+                        self.raise_error(
+                            "Autoregressive rollout step produced 0 timesteps; "
+                            "verify prediction_length > 0."
+                        )
+                    step_sample = step_sample.to(
+                        device=cur_context.device, dtype=cur_context.dtype
+                    )
 
-                if on_chunk is not None:
-                    on_chunk(step_chunk)
+                    # Slide normalized context window
+                    cur_context = torch.cat([cur_context, step_sample], dim=1)[
+                        :, -context_len:, :
+                    ]
 
-                total_generated += steps_to_take
-                pbar.update(steps_to_take)
+                    # Denormalize step for output
+                    step_denorm = self.denormalize(step_sample)
 
-        trajectory = torch.cat(collected_steps, dim=1).squeeze(0)
-        return trajectory
+                    steps_to_take = min(step_denorm.shape[1], n_steps - total_generated)
+                    step_chunk = step_denorm[:, :steps_to_take, :]
+                    collected_steps.append(step_chunk.detach().cpu())
+
+                    if on_chunk is not None:
+                        on_chunk(step_chunk)
+
+                    total_generated += steps_to_take
+                    pbar.update(steps_to_take)
+
+            trajectory = torch.cat(collected_steps, dim=1).squeeze(0)
+            return trajectory
+        finally:
+            if was_training:
+                self.train()

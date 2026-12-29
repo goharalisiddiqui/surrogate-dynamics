@@ -59,6 +59,7 @@ class TimeseriesSimplePlotter(SimplePlotter):
     """
 
     _IDENTIFIER = "SIMPLE"
+    _PRESERVE_SEQUENCE_DIM: bool = False
     _COMPATIBLE_DATAMODULES: List[str] = []
     _COMPATIBLE_EMBEDDINGS: List[str] = []
     _REQUIRED_ARGS = SimplePlotter._REQUIRED_ARGS.copy()
@@ -197,6 +198,112 @@ class TimeseriesSimplePlotter(SimplePlotter):
             return (None,)
         arr = np.asarray(species_ids, dtype=np.int64).ravel()
         return (int(arr.size), arr.tobytes())
+
+    def _pred_decode_cache_key(
+        self,
+        pred: Any,
+        species_ids: Optional[np.ndarray],
+    ) -> Tuple[Any, ...]:
+        """
+        Return a canonical decode cache key aligned to ``pred``'s decoded frame count.
+
+        Aligning ``species_ids`` to the decoded frame count avoids redundant
+        re-decoding in subclasses (such as :class:`GeometryDistributionPlotter`
+        and :class:`InternalEnergyPlotter`) when ``self.vals['species_id']``
+        was expanded to per-frame length during :meth:`plot`.
+        """
+        aligned_sids = species_ids
+        if species_ids is not None and pred is not None and hasattr(pred, "shape"):
+            shape = tuple(int(d) for d in pred.shape)
+            if len(shape) == 2:
+                n_frames = shape[0]
+            elif len(shape) > 2:
+                n_frames = int(np.prod(shape[:-1]))
+            else:
+                n_frames = 1 if len(shape) == 1 and shape[0] > 0 else 0
+            if n_frames > 0:
+                aligned_sids = self._align_species_length(species_ids, n_frames)
+        return (
+            id(pred),
+            bool(getattr(self, "_PRESERVE_SEQUENCE_DIM", False)),
+            self._species_ids_cache_key(aligned_sids),
+        )
+
+    def _check_selections_validity(self, selection: Any, data: Any, dataname: str) -> None:
+        if not getattr(self, "_PRESERVE_SEQUENCE_DIM", False) or not selection:
+            super()._check_selections_validity(selection, data, dataname)
+            return
+
+        if not isinstance(selection, dict):
+            self.raise_error(f"{selection} must be a dictionary.")
+
+        sel_type = type(next(iter(selection.values())))
+        if sel_type not in (int, str, list):
+            self.raise_error("Selection values must be int, str, or list.")
+        for value in selection.values():
+            if not isinstance(value, sel_type):
+                raise ValueError(
+                    f"All values in selection must be of the same type: {sel_type}."
+                )
+
+        if sel_type is int and isinstance(data, np.ndarray) and data.ndim == 3:
+            for idx in selection.values():
+                if idx >= data.shape[-1]:
+                    raise ValueError(
+                        f"Index {idx} exceeds the available data length "
+                        f"(length {data.shape[-1]})."
+                    )
+            return
+
+        if sel_type is list and isinstance(data, dict):
+            for value in selection.values():
+                if (
+                    len(value) != 2
+                    or not isinstance(value[0], str)
+                    or not isinstance(value[1], int)
+                ):
+                    raise ValueError("List values must be of the form (str, int).")
+                key, idx = value[0], value[1]
+                if key not in data:
+                    raise ValueError(
+                        f"Key '{key}' from selection not found in '{dataname}'."
+                    )
+                if len(data[key].shape) < 2:
+                    raise ValueError(
+                        f"Data for key '{key}' must be at least 2D to select an index. "
+                        f"Found shape: {data[key].shape} for key '{key}' in data."
+                    )
+                feat_dim = data[key].shape[-1] if data[key].ndim == 3 else data[key].shape[1]
+                if idx >= feat_dim:
+                    raise ValueError(
+                        f"Index {idx} for key '{key}' exceeds the available data length "
+                        f"(length {feat_dim})."
+                    )
+            return
+
+        super()._check_selections_validity(selection, data, dataname)
+
+    def _parse_selection(self, selection: Any, data: Any, dataname: str) -> Dict[str, Any]:
+        if not selection:
+            return {}
+        if not getattr(self, "_PRESERVE_SEQUENCE_DIM", False):
+            return super()._parse_selection(selection, data, dataname)
+
+        self._check_selections_validity(selection, data, dataname)
+        sel_type = type(next(iter(selection.values())))
+        if sel_type is int and isinstance(data, np.ndarray) and data.ndim == 3:
+            return {
+                key: self._convert_to_numpy(data[..., idx])
+                for key, idx in selection.items()
+            }
+        if sel_type is list and isinstance(data, dict):
+            selected_data: Dict[str, Any] = {}
+            for key, value in selection.items():
+                arr = data[value[0]]
+                sliced = arr[..., value[1]] if arr.ndim == 3 else arr[:, value[1]]
+                selected_data[key] = self._convert_to_numpy(sliced)
+            return self.cos_sin_to_angle(selected_data)
+        return super()._parse_selection(selection, data, dataname)
 
     @classmethod
     def get_compatible_datamodules(cls) -> List[str]:
@@ -423,6 +530,7 @@ class TimeseriesSimplePlotter(SimplePlotter):
             device = torch.device("cpu")
 
         pred_tensor = torch.as_tensor(pred, dtype=model_dtype, device=device)
+        preserve_seq_shape: Optional[Tuple[int, int]] = None
         if pred_tensor.ndim == 0:
             pred_tensor = pred_tensor.reshape(1, 1)
         elif pred_tensor.ndim == 1:
@@ -430,6 +538,11 @@ class TimeseriesSimplePlotter(SimplePlotter):
                 return None
             pred_tensor = pred_tensor.unsqueeze(0)
         elif pred_tensor.ndim > 2:
+            if pred_tensor.ndim == 3 and getattr(self, "_PRESERVE_SEQUENCE_DIM", False):
+                preserve_seq_shape = (
+                    int(pred_tensor.shape[0]),
+                    int(pred_tensor.shape[1]),
+                )
             pred_tensor = pred_tensor.reshape(-1, pred_tensor.shape[-1])
 
         if pred_tensor.shape[0] == 0:
@@ -473,15 +586,26 @@ class TimeseriesSimplePlotter(SimplePlotter):
 
         if not decoded_chunks:
             return None
+
+        def _restore_seq_shape(arr: np.ndarray) -> np.ndarray:
+            if preserve_seq_shape is None:
+                return arr
+            n_seq, n_steps = preserve_seq_shape
+            if arr.shape[0] == n_seq * n_steps:
+                return arr.reshape((n_seq, n_steps) + arr.shape[1:])
+            return arr
+
         if isinstance(decoded_chunks[0], dict):
             return {
-                k: np.concatenate(
-                    [self._convert_data(c[k]) for c in decoded_chunks], axis=0
+                k: _restore_seq_shape(
+                    np.concatenate(
+                        [self._convert_data(c[k]) for c in decoded_chunks], axis=0
+                    )
                 )
                 for k in decoded_chunks[0].keys()
             }
-        return np.concatenate(
-            [self._convert_data(c) for c in decoded_chunks], axis=0
+        return _restore_seq_shape(
+            np.concatenate([self._convert_data(c) for c in decoded_chunks], axis=0)
         )
 
     def _extract_decoded_values(
@@ -787,10 +911,7 @@ class TimeseriesSimplePlotter(SimplePlotter):
             decoded_pred = self._decode_predictions(pred, species_ids=raw_sids)
             self._last_decoded_pred = decoded_pred
             self._last_decoded_pred_id = id(pred)
-            self._last_decoded_pred_key = (
-                id(pred),
-                self._species_ids_cache_key(raw_sids),
-            )
+            self._last_decoded_pred_key = self._pred_decode_cache_key(pred, raw_sids)
         else:
             decoded_pred = pred
         prepared_labels = self._prepare_labels_for_selection(labels)

@@ -176,6 +176,8 @@ All three are auto-inferred from the DataModule by `extract_args_from_datamodule
 | `lora` | `bool` | `False` | Enable LoRA fine-tuning on `Moirai2Module`. See [`moirai2/README.md`](moirai2/README.md). |
 | `lora_args` | `dict \| None` | `None` | LoRA config (`r`, `alpha`, `dropout`, `target_modules`, `trainable_modules`). Non-empty dict implicitly enables LoRA. |
 | `freeze_backbone` | `bool` | `False` | Freeze `propagator.encoder` and train only `in_proj`/`out_proj` (when `lora: False`). |
+| `cache_dir` | `str \| None` | `None` | Custom HuggingFace Hub cache directory forwarded to `Moirai2Module.from_pretrained`. |
+| `local_files_only` | `bool` | `False` | Restrict HuggingFace Hub loading strictly to local cached files (offline HPC mode). |
 
 ---
 
@@ -270,11 +272,11 @@ All propagators inherit optimizer, learning rate, warmup, and scheduler options 
 | Option | Type | Default | Inherited From | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `lrate` | `float` | `0.001` | `CENetBase` | Initial learning rate for the optimizer. |
-| `weight_decay` | `float` | `0.0` | `CENetBase` | L2 / decoupled weight decay (applied only to $\ge 2$-D non-norm weight matrices in `DartsForecastingModel`). |
+| `weight_decay` | `float` | `0.0` | `CENetBase` | L2 / decoupled weight decay (applied only to $\ge 2$-D non-norm, non-embedding weight matrices across all `AutoregressivePropagatorBase` propagators). |
 | `optimizer` | `str` | `"Adam"` | `CENetBase` | PyTorch optimizer name (e.g., `"Adam"`, `"AdamW"`, `"SGD"`). |
 | `optimizer_args` | `dict \| None` | `None` | `CENetBase` | Additional keyword arguments forwarded to the optimizer constructor (e.g., `betas`, `eps`). |
 | `lr_warmup` | `bool` | `False` | `CENetBase` | Enable linear/configured learning-rate warmup before the main scheduler. |
-| `lr_warmup_args` | `dict \| None` | `None` | `CENetBase` | Warmup schedule parameters (e.g., `warmup_epochs`, `start_factor`). |
+| `lr_warmup_args` | `dict \| None` | `None` | `CENetBase` | Warmup schedule parameters (e.g., `epochs`, `start_factor`). |
 | `lr_scheduler` | `str \| None` | `None` | `CENetBase` | PyTorch LR scheduler name (e.g., `"ReduceLROnPlateau"`, `"CosineAnnealingLR"`). |
 | `lr_scheduler_args` | `dict \| None` | `None` | `CENetBase` | Keyword arguments forwarded to `lr_scheduler` (e.g., `factor`, `patience`, `min_lr`, `T_max`). |
 

@@ -1,5 +1,7 @@
 import contextlib
+import copy
 import os
+import warnings
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import collective_encoder.ce_run_base as crb
@@ -87,23 +89,36 @@ def validate_plotters_for_prediction(test_plotters: Union[dict, list, None]) -> 
                     f"or 'latent' instead."
                 )
 
+        def _is_label_ref(raw_val: Any) -> bool:
+            val = str(raw_val or "").strip().lower()
+            return (
+                val.startswith("labels:")
+                or val.startswith("labels_")
+                or (val.startswith("labels") and len(val) == 6)
+            )
+
+        def _check_axis_dict(context_label: str, mapping: Dict[str, Any]) -> None:
+            for ax in ("x", "y", "z"):
+                if ax in mapping and _is_label_ref(mapping[ax]):
+                    raise ValueError(
+                        f"Test plotter '{name}' {context_label} references ground-truth "
+                        f"'{mapping[ax]}', but 'predictor' generates a free-running rollout without "
+                        f"ground-truth labels. Ground-truth labels are unavailable during prediction. "
+                        f"Please remove references to labels or plot predictions instead."
+                    )
+
+        _check_axis_dict("config", args)
         for k, v in args.items():
             if isinstance(v, dict):
+                _check_axis_dict(f"'{k}'", v)
                 for sub_k, sub_v in v.items():
                     if isinstance(sub_v, dict):
-                        for ax in ["x", "y", "z"]:
-                            val = str(sub_v.get(ax, "")).strip().lower()
-                            if (
-                                val.startswith("labels:")
-                                or val.startswith("labels_")
-                                or (val.startswith("labels") and len(val) == 6)
-                            ):
-                                raise ValueError(
-                                    f"Test plotter '{name}' callback '{sub_k}' references ground-truth "
-                                    f"'{sub_v[ax]}', but 'predictor' generates a free-running rollout without "
-                                    f"ground-truth labels. Ground-truth labels are unavailable during prediction. "
-                                    f"Please remove references to labels or plot predictions instead."
-                                )
+                        _check_axis_dict(f"callback '{sub_k}'", sub_v)
+            elif isinstance(v, list):
+                for idx, item in enumerate(v):
+                    if isinstance(item, dict):
+                        item_label = item.get("name") or f"{k}[{idx}]"
+                        _check_axis_dict(f"'{item_label}'", item)
 
 
 def prepare_prediction_config(
@@ -229,7 +244,7 @@ def _prepare_likelihood_args_for_prediction(
 
     norm_range = None
     if getattr(model, "normIn", False) and hasattr(model, "Range"):
-        norm_range = model.Range.detach().cpu().numpy()
+        norm_range = _tensor_to_numpy(model.Range)
 
     out_dir = run_dir if run_dir else os.getcwd()
     os.makedirs(out_dir, exist_ok=True)
@@ -434,22 +449,26 @@ def load_model_for_prediction(
 
             nn_cls = get_module("models", nn_type)
             ckpt_data = torch.load(
-                nn_ckpt, weights_only=False, map_location=device
+                nn_ckpt, weights_only=False, map_location="cpu"
             )
-            nn_args_saved = dict(
+            nn_args_saved = copy.deepcopy(
                 ckpt_data.get("hyper_parameters", {}).get("args", {})
             )
 
             # Force autoregressive prediction type
             nn_args_saved["prediction_type"] = "autoregressive"
 
-            # Merge user overrides if any
+            # Recursively merge user overrides (preserving nested dicts like darts_model_args / lora_args)
             user_model_args = (
                 config.get("network_args") or config.get("model_args") or {}
             )
-            for k, v in user_model_args.items():
-                if k != "normIn":
-                    nn_args_saved[k] = v
+            filtered_user_args = {
+                k: copy.deepcopy(v)
+                for k, v in user_model_args.items()
+                if k != "normIn"
+            }
+            if filtered_user_args:
+                recursive_update(nn_args_saved, filtered_user_args)
 
             nn_args = nn_cls.extract_args_from_datamodule(dm, nn_args_saved)
 
@@ -481,7 +500,17 @@ def load_model_for_prediction(
                         ): v
                         for k, v in state_dict.items()
                     }
-                model.load_state_dict(state_dict, strict=False)
+                incompatible = model.load_state_dict(state_dict, strict=False)
+                if incompatible.missing_keys or incompatible.unexpected_keys:
+                    warn_msg = (
+                        f"Checkpoint '{nn_ckpt}' loaded with key mismatches: "
+                        f"missing_keys={incompatible.missing_keys}, "
+                        f"unexpected_keys={incompatible.unexpected_keys}"
+                    )
+                    if hasattr(model, "log_warn"):
+                        model.log_warn(warn_msg)
+                    warnings.warn(warn_msg, UserWarning, stacklevel=2)
+            del state_dict, ckpt_data
         else:
             nn_type = config.get("network_type") or config.get("model_type")
             if nn_type is None:

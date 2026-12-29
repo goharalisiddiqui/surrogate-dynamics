@@ -44,25 +44,28 @@ datamodule_args:
                   0: aspirin
                   1: benzene
 
-              # Per-element topological histograms (from dict labels)
+              # Per-element topological histograms (from TOPOLOGY dict labels)
               labels_selection:
-                  bond_lengths: bond_lengths
+                  bonds: bonds
                   angles: angles
-                  dihedrals: dihedrals
+                  torsions_cos: cos_torsions
+                  torsions_sin: sin_torsions
               plots_hist_cb:
-                  - x: bond_lengths
-                    name: bond_lengths_hist
+                  - x: bonds
+                    name: bonds_hist
                     xlabel: "Bond Length (Å)"
                     bins: 60
                     per_element: True
                     per_element_layout: grid
                     ncols: 4
                     deduplicate_pairs: True
-                  - x: dihedrals
-                    name: dihedrals_hist
+                    species_id: 0
+                  - x: torsions
+                    name: torsions_hist
                     xlabel: "Dihedral (rad)"
                     angles: True
                     per_element: True
+                    species_id: 0
 ```
 
 ---
@@ -71,7 +74,7 @@ datamodule_args:
 
 Defined in [`timeseries.py`](timeseries.py). Inherits from `collective_encoder.dataanalysers.simple.SimpleDataAnalyser` -> `BaseDataAnalyser` -> `BasePlotter`.
 
-When neither `data_selection` nor `labels_selection` is specified, `TimeseriesDataAnalyser` automatically selects the first `max_features` channels (`feature_0`, ..., `feature_{k-1}`). For `ATOMISTIC_DARTS` datasets with dictionary labels (such as `TOPOLOGY` labels), `parse_data()` unpacks `dict_label_slices` into keyed arrays so `labels_selection` can select keys by name (e.g., `bond_lengths`, `angles`, `dihedrals`).
+When neither `data_selection` nor `labels_selection` is specified, `TimeseriesDataAnalyser` automatically selects the first `max_features` channels (`feature_0`, ..., `feature_{k-1}`). For `ATOMISTIC_DARTS` datasets with dictionary labels (such as `TOPOLOGY` labels), `parse_data()` unpacks `dict_label_slices` into keyed arrays so `labels_selection` can select keys by name (e.g., `bonds`, `angles`, `cos_torsions`, `sin_torsions`).
 
 ### Generated Plots
 
@@ -128,6 +131,7 @@ Each dictionary in `plots_hist_cb` supports standard `SimpleDataAnalyser` histog
 | `per_element_layout` | `str` | `"grid"` | Output layout when `per_element: True`: `"grid"` (single multi-panel figure), `"files"` (one PNG per element in `<name>_elements/`), or `"both"`. |
 | `ncols` | `int` | `4` | Maximum subplot columns when `per_element_layout` is `"grid"` or `"both"`. |
 | `deduplicate_pairs` | `bool` | `True` | Deduplicate undirected/symmetric atom pairs (e.g., `(i, j)` and `(j, i)`) using topology metadata resolved from the dataset's `embedding_model`. |
+| `species_id` | `int \| None` | `None` | Optional species ID restricting the per-element histogram rows and topology atom labels to that species in multi-species datasets. |
 | `angles` | `bool` | `False` | Treat values as periodic angles/dihedrals in $[-\pi, \pi]$ and compute circular mean and circular standard deviation. |
 | `bins` | `int` | `60` | Number of histogram bins per element. |
 | `xlabel` | `str` | `var_key` | X-axis label for each subplot. |
@@ -143,7 +147,7 @@ Each dictionary in `plots_hist_cb` supports standard `SimpleDataAnalyser` histog
 | `plots_hist_cb` | `list[dict]` | `[]` | `SimpleDataAnalyser` | List of configured histogram specifications (supports `per_element: True` in `TimeseriesDataAnalyser`). |
 | `parallel` | `bool` | `True` | `SimpleDataAnalyser` | Enable parallel plotting where supported by `SimpleDataAnalyser`. |
 | `transformed_values` | `dict \| None` | `None` | `BasePlotter` | Derived expressions/transforms computed from selected `vals` before plotting. |
-| `plots_2dscatter_cb` | `list[dict]` | `[]` | `BasePlotter` | List of 2-D scatter plot specifications (`x`, `y`, optional colorbar `cb`, `name`, etc.). |
+| `plots_2dscatter_cb` | `list[dict]` | `[]` | `BasePlotter` | List of 2-D scatter plot specifications (`x`, `y`, optional colorbar `color`, `name`, etc.). |
 | `correlations` | `list[dict]` | `[]` | `BasePlotter` | List of correlation matrix specifications (`x`, `y`, `name`). |
 | `logger` | `Logger \| None` | `None` | `BasePlotter` | Optional Lightning/CSV logger instance passed by the runner for saving figures. |
 

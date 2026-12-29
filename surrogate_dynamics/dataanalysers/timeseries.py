@@ -1346,6 +1346,25 @@ class TimeseriesDataAnalyser(SimpleDataAnalyser):
         ncols_req = max(1, int(spec.get("ncols", 4)))
 
         spec_sid = spec.get("species_id")
+        if spec_sid is not None and getattr(self, "_species_ids", None) is not None:
+            sids = np.asarray(self._species_ids, dtype=np.int64).reshape(-1)
+            n_rows = raw_arr.shape[0]
+            if len(sids) == n_rows:
+                row_sids = sids
+            elif len(sids) > 0 and n_rows % len(sids) == 0:
+                row_sids = np.repeat(sids, n_rows // len(sids))
+            else:
+                row_sids = None
+            if row_sids is not None:
+                mask = row_sids == int(spec_sid)
+                if not np.any(mask):
+                    self.log_warn(
+                        f"No rows matched species_id={spec_sid} for per-element "
+                        f"histogram '{base_name}'."
+                    )
+                    return
+                raw_arr = raw_arr[mask]
+
         atom_tuples, z_list, prefix = self._resolve_hist_element_metadata(
             var_key, is_dih, species_id=spec_sid
         )

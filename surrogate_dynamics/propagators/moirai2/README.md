@@ -19,6 +19,8 @@ Under `model_args` in your training YAML configuration:
 | `lora` | `bool` | `False` | Enable LoRA fine-tuning on the pretrained `Moirai2Module` backbone. |
 | `lora_args` | `dict` | `None` | Dictionary configuring LoRA hyperparameters, `target_modules`, and `trainable_modules` (implicitly enables `lora: True` if non-empty). |
 | `freeze_backbone` | `bool` | `False` | When `True` (and `lora: False`), freezes the Transformer `encoder` and only trains `in_proj` and `out_proj`. |
+| `cache_dir` | `str \| None` | `None` | Custom HuggingFace Hub cache directory forwarded to `Moirai2Module.from_pretrained`. |
+| `local_files_only` | `bool` | `False` | Restrict HuggingFace Hub loading strictly to local cached files (offline HPC mode). |
 
 ---
 

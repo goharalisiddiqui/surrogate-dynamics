@@ -69,10 +69,14 @@ class RotaryProjection(Projection):
 
     def _init_freq(self, max_len: int):
         if self.cos is None or self.cos.size(-2) < max_len:
-            position = torch.arange(
-                max_len, device=self.theta.device, dtype=self.theta.dtype
+            freq_dtype = (
+                torch.float64 if self.theta.dtype == torch.float64 else torch.float32
             )
-            m_theta = einsum(position, self.theta, "length, width -> length width")
+            position = torch.arange(
+                max_len, device=self.theta.device, dtype=freq_dtype
+            )
+            theta = self.theta.to(dtype=freq_dtype)
+            m_theta = einsum(position, theta, "length, width -> length width")
             m_theta = repeat(m_theta, "length width -> length (width 2)")
             self.register_buffer("cos", torch.cos(m_theta), persistent=False)
             self.register_buffer("sin", torch.sin(m_theta), persistent=False)

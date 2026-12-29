@@ -23,8 +23,6 @@ Every run recursively merges `defaults.yaml` <- `<user_config.yaml>` <- `debug.y
 | `overwrite` | `bool` | `False` | Yes | Allow overwriting an existing `<outfolder>_<nexp>` directory. |
 | `output_to_file` | `bool` | `False` | Yes (`dmod`/`trainer`) | Redirect stdout/stderr to `<run_dir>/out.txt`. |
 | `debug` | `bool` | `False` | No | Apply `debug.yaml` overrides (equivalent to passing `--debug` on the CLI). |
-| `save_checkpoint` | `bool` | `True` (`dmod`) / `False` (`trainer`) | No | Persist Lightning model checkpoints under `<run_dir>/checkpoints/`. |
-| `save_serial_model` | `bool` | `False` (`dmod`, `trainer`) | No | Export a serialized model file after training. |
 
 ---
 
@@ -75,11 +73,21 @@ Used with `surrogate-dynamics-train` to train a propagator from scratch or fine-
 | `lr_scheduler` | `str \| None` | `null` | PyTorch learning rate scheduler name (e.g., `"ReduceLROnPlateau"`, `"CosineAnnealingLR"`). |
 | `lr_scheduler_args` | `dict \| None` | `None` | Arguments forwarded to `lr_scheduler`. |
 | `lr_warmup` | `bool` | `False` | Enable learning-rate warmup. |
-| `lr_warmup_args` | `dict \| None` | `None` | Warmup configuration dictionary. |
+| `lr_warmup_args` | `dict \| None` | `None` | Warmup configuration dictionary (`epochs`, `start_factor`). |
+| `ema` | `bool` | `False` | Enable Exponential Moving Average (`EMACallback`) of model weights during training and validation checkpointing. |
+| `ema_args` | `dict \| None` | `None` | Keyword arguments forwarded to `EMACallback` (e.g., `decay`). |
+| `gradient_clip` | `bool` | `False` | Enable gradient clipping in PyTorch Lightning `Trainer`. |
+| `gradient_clip_args` | `dict \| None` | `None` | Gradient clipping settings (`val`, `algorithm`). |
+| `early_stopping` | `bool` | `True` | Enable `EarlyStopping` monitoring `val_loss` when validation data is non-empty. |
+| `early_stopping_args` | `dict \| None` | `None` | Early stopping parameters (`patience`, `min_delta`). |
+| `logger` | `str \| None` | `"csv"` | Experiment logger (`"csv"` for local `CSVPlotLogger`, or `"wandb"` for `WandbLogger` + `CSVPlotLogger`). |
+| `logger_args` | `dict \| None` | `None` | Keyword arguments forwarded to the configured logger (e.g., `project`, `entity` for `"wandb"`). |
+| `seed` | `int \| None` | `None` | Optional random seed applied for reproducible training runs. |
 | `normIn` | `bool` | `False` | Enable DataModule-based input normalization inside the model *(must be `False` for `MOIRAI2` and `TTM`, which use internal scaling)*. |
 | `nogpu` | `bool` | `False` | Force CPU execution even if CUDA GPUs are available. |
 | `export_latent` | `bool` | `False` | Export latent arrays after training. |
-| `load_datamodule` | `str \| None` | `None` | Path to a prepared DataModule run directory containing `datamodule.pth`. When set, only `batch_size`, `val_batch_size`, `test_batch_size`, and `num_workers` may be overridden in `datamodule_args`. |
+| `save_metatomic` | `bool` | `False` | Export a metatomic TorchScript model after training when supported by the dataset. |
+| `load_datamodule` | `str \| None` | `None` | Path to a prepared DataModule run directory containing `datamodule.pth`. When set, only `batch_size`, `val_batch_size`, `test_batch_size`, `num_workers`, `persistent_workers`, `lag`, and `symmetric_lag` may be overridden in `datamodule_args`. |
 | `model_type` *(alias: `network_type`)* | `str` | *(required)* | Registered propagator identifier (`DARTS`, `MOIRAI2`, `TTM`; see [`propagators/README.md`](../propagators/README.md)). |
 | `model_args` *(alias: `network_args`)* | `dict` | `{}` | Model configuration dictionary. |
 | `test_plotters` | `list[dict] \| dict \| None` | `None` | Optional test plotters executed after training finishes (see [`testplotters/README.md`](../testplotters/README.md)). |

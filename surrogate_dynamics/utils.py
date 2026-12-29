@@ -340,9 +340,11 @@ def calculate_transfer_matrix(
     trajectory: np.ndarray, lag: int = 1
 ) -> np.ndarray:
     """
-    Estimate the linear transfer (Koopman) matrix $K(\\tau) = C_0^{-1} C_\\tau$
+    Estimate the linear transfer (Koopman) matrix $K(\\tau)$ solving
+    $\\min_K \\|X_t K - X_{t+\\tau}\\|_F^2$ directly via SVD least squares
     from one 2-D trajectory ``(T, D)`` or a batch of independent 3-D trajectories
-    ``(N, T, D)`` without stitching across trajectory boundaries.
+    ``(N, T, D)`` without stitching across trajectory boundaries or squaring
+    the condition number via normal equations.
 
     Parameters
     ----------
@@ -391,7 +393,5 @@ def calculate_transfer_matrix(
     if X_t.shape[0] == 0:
         raise ValueError("No finite lagged snapshot pairs available to estimate transfer matrix.")
 
-    C0 = X_t.T @ X_t
-    Ctau = X_t.T @ X_t1
-    K, _, _, _ = np.linalg.lstsq(C0, Ctau, rcond=None)
+    K, _, _, _ = np.linalg.lstsq(X_t, X_t1, rcond=None)
     return np.asarray(K, dtype=np.float64)

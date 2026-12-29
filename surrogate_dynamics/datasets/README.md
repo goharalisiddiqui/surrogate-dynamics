@@ -48,14 +48,15 @@ Wraps each sequence in a `darts.TimeSeries`, splits components into targets, fut
 | `past_target` | `(context_length, target_dim)` | `default_dtype` | Always |
 | `past_observed_target` | `(context_length, target_dim)` | `bool` | Always |
 | `past_is_pad` | `(context_length,)` | `bool` | Always |
-| `future_target` | `(prediction_length, target_dim)` | `default_dtype` | `prediction_length > 0` |
-| `future_observed_target` | `(prediction_length, target_dim)` | `bool` | `prediction_length > 0` |
-| `future_is_pad` | `(prediction_length,)` | `bool` | `prediction_length > 0` |
-| `feat_dynamic_real` | `(context_length + prediction_length, feat_dynamic_real_dim)` | `default_dtype` | Future dynamic covariates present |
-| `observed_feat_dynamic_real` | `(context_length + prediction_length, feat_dynamic_real_dim)` | `bool` | Future dynamic covariates present |
+| `future_target` | `(prediction_length * n_seq_per_sample, target_dim)` | `default_dtype` | `prediction_length > 0` |
+| `future_observed_target` | `(prediction_length * n_seq_per_sample, target_dim)` | `bool` | `prediction_length > 0` |
+| `future_is_pad` | `(prediction_length * n_seq_per_sample,)` | `bool` | `prediction_length > 0` |
+| `feat_dynamic_real` | `(context_length + prediction_length * n_seq_per_sample, feat_dynamic_real_dim)` | `default_dtype` | Future dynamic covariates present |
+| `observed_feat_dynamic_real` | `(context_length + prediction_length * n_seq_per_sample, feat_dynamic_real_dim)` | `bool` | Future dynamic covariates present |
 | `past_feat_dynamic_real` | `(context_length, past_feat_dynamic_real_dim)` | `default_dtype` | Past dynamic covariates present |
 | `past_observed_feat_dynamic_real` | `(context_length, past_feat_dynamic_real_dim)` | `bool` | Past dynamic covariates present |
 | `static_covariates` | `(static_covariates_dim,)` | `default_dtype` | Static covariates present |
+| `species_id` | scalar `()` | `torch.long` | `AtomisticDarts` only (when `ase.Atoms.info["species_id"]` is present) |
 
 ### Configuration Usage
 
@@ -149,7 +150,7 @@ Inherits `context_length` and `prediction_length` from `DartsTimeseriesDataset`,
 | :--- | :--- | :--- | :--- |
 | `feature_dataset_args` | `dict \| None` | `None` | Configuration dictionary forwarded to the inner `feature_dataset`. Note: if the inner dataset supports `precompute_graphs`, `AtomisticDarts` defaults it to `False` to enable lazy batched PyG graph construction. |
 | `embedding_layer` | `nn.Module \| str \| Path \| None` | `None` | Pretrained `collective-encoder` run directory (uses `get_latent()`), `.pt`/`.pth`/TorchScript file path, or `nn.Module` mapping each frame's features to a 1-D vector. Defaults to `nn.Flatten(start_dim=1)`. |
-| `chunk_length` | `int \| None` | `None` | Effective number of frames per sequence chunk. Auto-computed during `_prepare_dataset()` from datareader `CHUNK` / `COARSE_GRAIN` processors (`chunk_length // cg_window`). |
+| `chunk_length` | `int \| None` | `None` | Effective number of frames per sequence chunk. Auto-computed during `_prepare_dataset()` from datareader `CHUNK` / `COARSE_GRAIN` processors (`math.ceil(chunk_length / cg_window)`). |
 | `model_type` | `str \| None` | `None` | Optional override for loading a `collective-encoder` checkpoint when `embedding_layer` is a run directory. |
 | `network_type` | `str \| None` | `None` | Optional network identifier override when loading `embedding_layer` from a run directory. |
 | `species_covariate_encoding` | `str` | `"scalar"` | How per-sequence `species_id` metadata (when present on `ase.Atoms.info["species_id"]`) is appended to `static_covariates`: `"scalar"` (shape `(N, 1)`) or `"onehot"` / `"one_hot"` / `"one-hot"` (shape `(N, num_species)`). |

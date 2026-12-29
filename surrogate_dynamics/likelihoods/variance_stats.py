@@ -16,6 +16,29 @@ import numpy as np
 import torch
 
 
+def _to_numpy(val: Any) -> np.ndarray:
+    """
+    Convert a tensor or array-like object to a NumPy array, upcasting
+    ``torch.bfloat16`` tensors to ``torch.float32`` before conversion.
+
+    Parameters
+    ----------
+    val : torch.Tensor or array-like
+        Input tensor or array-like object.
+
+    Returns
+    -------
+    np.ndarray
+        NumPy array representation of ``val``.
+    """
+    if isinstance(val, torch.Tensor):
+        t = val.detach().cpu()
+        if t.dtype == torch.bfloat16:
+            t = t.float()
+        return t.numpy()
+    return np.asarray(val)
+
+
 def _mask_sample_array(
     values: Any,
     observed: Any = None,
@@ -25,26 +48,13 @@ def _mask_sample_array(
     Convert ``values`` to float64 and replace unobserved or padded positions
     with ``np.nan``.
     """
-    arr = (
-        values.detach().cpu().numpy()
-        if isinstance(values, torch.Tensor)
-        else np.asarray(values)
-    )
-    arr = np.array(arr, dtype=np.float64, copy=True)
+    arr = np.array(_to_numpy(values), dtype=np.float64, copy=True)
     if observed is not None:
-        obs_arr = (
-            observed.detach().cpu().numpy()
-            if isinstance(observed, torch.Tensor)
-            else np.asarray(observed)
-        ).astype(bool)
+        obs_arr = _to_numpy(observed).astype(bool)
         if obs_arr.shape == arr.shape:
             arr[~obs_arr] = np.nan
     if is_pad is not None:
-        pad_arr = (
-            is_pad.detach().cpu().numpy()
-            if isinstance(is_pad, torch.Tensor)
-            else np.asarray(is_pad)
-        ).astype(bool)
+        pad_arr = _to_numpy(is_pad).astype(bool)
         if pad_arr.ndim == 1 and arr.ndim == 2 and pad_arr.shape[0] == arr.shape[0]:
             arr[pad_arr, :] = np.nan
         elif pad_arr.shape == arr.shape:
@@ -105,7 +115,7 @@ def _extract_target_array_from_dataset(dataset: Any) -> np.ndarray:
         if isinstance(raw, tuple) and len(raw) >= 1:
             raw = raw[0]
         if isinstance(raw, torch.Tensor):
-            raw = raw.detach().cpu().numpy()
+            raw = _to_numpy(raw)
         if isinstance(raw, np.ndarray) and raw.size > 0 and raw.dtype != object:
             return np.asarray(raw, dtype=np.float64)
 
@@ -137,7 +147,7 @@ def _extract_target_array_from_dataset(dataset: Any) -> np.ndarray:
                 seq = past
             seqs.append(seq)
         elif isinstance(item, (torch.Tensor, np.ndarray)):
-            arr = item.detach().cpu().numpy() if isinstance(item, torch.Tensor) else item
+            arr = _to_numpy(item) if isinstance(item, torch.Tensor) else item
             seqs.append(np.asarray(arr, dtype=np.float64))
         else:
             raise ValueError(

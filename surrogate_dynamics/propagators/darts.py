@@ -71,6 +71,7 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
     """
 
     _IDENTIFIER = "DARTS"
+    _SUPPORTS_MULTI_CHUNK = True
     _REQUIRED_ARGS = [
         "darts_model_name",
     ]
@@ -223,12 +224,38 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
         finally:
             cls._LOADING_FROM_CHECKPOINT = False
 
+    def _validate_foundation_finetuning(self) -> None:
+        """
+        Verify that a Darts :class:`FoundationModel` has ``enable_finetuning=True``
+        when training is started.
+
+        Raises
+        ------
+        ValueError
+            If ``self.propagator`` exposes ``_finetuning_quantile_indices`` set
+            to ``None`` (indicating ``enable_finetuning=False``).
+        """
+        prop = getattr(self, "propagator", None)
+        if (
+            prop is not None
+            and hasattr(prop, "_finetuning_quantile_indices")
+            and prop._finetuning_quantile_indices is None
+        ):
+            self.raise_error(
+                f"Cannot train Darts FoundationModel '{self.darts_model_name}' "
+                "with enable_finetuning=False (_finetuning_quantile_indices is None). "
+                "Set darts_model_args.enable_finetuning: True (or enable "
+                "lora=True / freeze_backbone=True) to fine-tune this model."
+            )
+
     def on_fit_start(self) -> None:
         """
         Validate at the start of training that autoregressive rollout is not enabled
-        during LoRA fine-tuning or backbone freezing.
+        during LoRA fine-tuning or backbone freezing, and that any Darts
+        :class:`FoundationModel` has ``enable_finetuning=True``.
         """
         super().on_fit_start()
+        self._validate_foundation_finetuning()
         use_lora = bool(self.lora) or bool(self.lora_args)
         if (use_lora or bool(self.freeze_backbone)) and self._is_autoregressive():
             self.raise_error(
@@ -237,6 +264,10 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
                 "are shuffled and multi-quantile losses are computed per window. "
                 "Set prediction_type='teacher_forced'."
             )
+
+    def training_step(self, batch, batch_idx) -> torch.Tensor:
+        self._validate_foundation_finetuning()
+        return super().training_step(batch, batch_idx)
 
     def _validate_lora_config(self, model_cls: type) -> None:
         """
@@ -313,23 +344,43 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
         elif bool(self.freeze_backbone):
             for param in self.propagator.parameters():
                 param.requires_grad = False
-            for head_name in (
+            head_names = (
                 "pre_transformer_resblock",
                 "output_head",
                 "tokenizer",
                 "output_projection_point",
                 "output_projection_quantiles",
-            ):
-                head_mod = getattr(self.propagator, head_name, None)
-                if isinstance(head_mod, nn.Module):
+                "input_patch_embedding",
+                "output_patch_embedding",
+                "in_layer",
+                "out_layer",
+            )
+            unfrozen_heads: List[str] = []
+            for mod_name, head_mod in self.propagator.named_modules():
+                if not mod_name:
+                    continue
+                leaf_name = mod_name.split(".")[-1]
+                if leaf_name in head_names or any(
+                    mod_name == h or mod_name.endswith(f".{h}")
+                    for h in head_names
+                ):
                     for param in head_mod.parameters():
                         param.requires_grad = True
+                    unfrozen_heads.append(mod_name)
             trainable_params = sum(
                 p.numel() for p in self.propagator.parameters() if p.requires_grad
             )
             total_params = sum(p.numel() for p in self.propagator.parameters())
+            if trainable_params == 0:
+                self.raise_error(
+                    f"freeze_backbone=True on {self.darts_model_name} "
+                    f"({type(self.propagator).__name__}) left 0 trainable parameters "
+                    f"(checked head module names: {head_names}). Use lora=True with "
+                    "explicit target_modules/trainable_modules or full fine-tuning instead."
+                )
             self.log_info(
-                f"Froze {self.darts_model_name} backbone: "
+                f"Froze {self.darts_model_name} backbone "
+                f"(unfrozen heads={unfrozen_heads}): "
                 f"trainable_params={trainable_params:,} / {total_params:,}"
             )
 
@@ -542,6 +593,36 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
             indices.append(matched_idx)
         return indices
 
+    def _get_propagator_nr_params(self) -> Optional[int]:
+        """
+        Inspect ``self.propagator`` to determine the number of likelihood parameters
+        produced by its output head for non-foundation Darts modules.
+
+        Returns
+        -------
+        int or None
+            Fixed parameter count of ``self.propagator``'s output head, or ``None``
+            if indeterminate.
+        """
+        prop = getattr(self, "propagator", None)
+        if prop is None:
+            return None
+        nr_params = getattr(prop, "nr_params", None)
+        if isinstance(nr_params, int) and nr_params > 0:
+            return nr_params
+        hparams = getattr(prop, "hparams", None)
+        if hparams is not None and hasattr(hparams, "get"):
+            hp_nr = hparams.get("nr_params")
+            if isinstance(hp_nr, int) and hp_nr > 0:
+                return hp_nr
+            out_dim = hparams.get("output_dim")
+            if isinstance(out_dim, (tuple, list)) and len(out_dim) >= 2:
+                return int(out_dim[-1])
+        out_dim_attr = getattr(prop, "output_dim", None)
+        if isinstance(out_dim_attr, (tuple, list)) and len(out_dim_attr) >= 2:
+            return int(out_dim_attr[-1])
+        return None
+
     def set_likelihood(
         self,
         likelihood: Union[str, Dict[str, Any], Any],
@@ -559,6 +640,11 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
         of pretrained quantiles and updates ``self.propagator.user_quantile_indices``
         so inference outputs match the likelihood's quantile dimension.
 
+        When ``self.propagator`` is a non-foundation Darts model already
+        configured with a :class:`QuantileRegression` likelihood and overridden
+        with another quantile likelihood omitting ``quantiles``, inherits the
+        existing quantile grid so the output head parameter count remains aligned.
+
         Parameters
         ----------
         likelihood : str, dict, object, or None
@@ -567,45 +653,124 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
         likelihood_args : dict, optional
             Arguments forwarded to
             :func:`~surrogate_dynamics.likelihoods.resolver.likelihood_resolver`.
+
+        Raises
+        ------
+        ValueError
+            If a non-quantile likelihood is supplied for a quantile-based Darts
+            ``FoundationModel``, if a requested quantile is absent from the
+            foundation model's pretrained quantiles, or if the new likelihood's
+            ``num_parameters`` is incompatible with the propagator's output head.
         """
+        prev_likelihood = getattr(self, "likelihood", None)
         l_args = dict(likelihood_args or {})
         pretrained_quantiles, q_offset = self._get_foundation_quantile_spec()
 
+        has_explicit_quantiles = "quantiles" in l_args or (
+            isinstance(likelihood, dict)
+            and (
+                "quantiles" in likelihood
+                or (
+                    isinstance(likelihood.get("args"), dict)
+                    and "quantiles" in likelihood["args"]
+                )
+            )
+        )
+
+        if pretrained_quantiles is not None:
+            if likelihood is not None and not self._is_quantile_likelihood_spec(
+                likelihood
+            ):
+                self.raise_error(
+                    f"Darts FoundationModel '{self.darts_model_name}' outputs "
+                    "pretrained quantiles and only supports QuantileRegression-based "
+                    f"likelihoods (or None), got {likelihood!r}."
+                )
+            if (
+                self._is_quantile_likelihood_spec(likelihood)
+                and not isinstance(likelihood, QuantileRegression)
+                and not has_explicit_quantiles
+            ):
+                l_args["quantiles"] = list(pretrained_quantiles)
+        elif (
+            isinstance(prev_likelihood, QuantileRegression)
+            and self._is_quantile_likelihood_spec(likelihood)
+            and not isinstance(likelihood, QuantileRegression)
+            and not has_explicit_quantiles
+        ):
+            l_args["quantiles"] = list(prev_likelihood.quantiles)
+        elif (
+            prev_likelihood is None
+            and self._is_quantile_likelihood_spec(likelihood)
+            and not isinstance(likelihood, QuantileRegression)
+            and not has_explicit_quantiles
+            and self._get_propagator_nr_params() == 1
+        ):
+            l_args["quantiles"] = [0.5]
+
+        effective_l_args = l_args if l_args else None
+        resolved_likelihood = (
+            likelihood_resolver(likelihood, effective_l_args)
+            if isinstance(likelihood, (str, dict))
+            else likelihood
+        )
+
         if (
             pretrained_quantiles is not None
-            and self._is_quantile_likelihood_spec(likelihood)
-            and "quantiles" not in l_args
-            and not (isinstance(likelihood, dict) and "quantiles" in likelihood)
+            and resolved_likelihood is not None
+            and not isinstance(resolved_likelihood, QuantileRegression)
         ):
-            l_args["quantiles"] = list(pretrained_quantiles)
+            self.raise_error(
+                f"Darts FoundationModel '{self.darts_model_name}' outputs "
+                "pretrained quantiles and only supports QuantileRegression-based "
+                f"likelihoods (or None), got {type(resolved_likelihood).__name__}."
+            )
 
-        super().set_likelihood(likelihood, l_args if l_args else None)
+        matched_q_indices: Optional[List[int]] = None
+        if pretrained_quantiles is not None:
+            if isinstance(resolved_likelihood, QuantileRegression):
+                user_quantiles = [float(q) for q in resolved_likelihood.quantiles]
+                matched_q_indices = self._match_quantile_indices(
+                    user_quantiles, pretrained_quantiles, offset=q_offset
+                )
+            elif resolved_likelihood is None:
+                median_q = (
+                    [0.5]
+                    if any(
+                        math.isclose(q, 0.5, abs_tol=1e-6)
+                        for q in pretrained_quantiles
+                    )
+                    else [pretrained_quantiles[len(pretrained_quantiles) // 2]]
+                )
+                matched_q_indices = self._match_quantile_indices(
+                    median_q, pretrained_quantiles, offset=q_offset
+                )
+        elif resolved_likelihood is not None:
+            expected_nr_params = self._get_propagator_nr_params()
+            new_nr_params = getattr(resolved_likelihood, "num_parameters", None)
+            if (
+                expected_nr_params is not None
+                and new_nr_params is not None
+                and int(new_nr_params) != int(expected_nr_params)
+            ):
+                self.raise_error(
+                    f"Incompatible likelihood '{type(resolved_likelihood).__name__}' "
+                    f"(num_parameters={new_nr_params}) for Darts model "
+                    f"'{self.darts_model_name}' whose output head has "
+                    f"nr_params={expected_nr_params}."
+                )
+
+        super().set_likelihood(resolved_likelihood, effective_l_args)
 
         prop = getattr(self, "propagator", None)
         if prop is not None:
             if hasattr(prop, "likelihood"):
                 prop.likelihood = self.likelihood
 
-            if pretrained_quantiles is not None and hasattr(
+            if matched_q_indices is not None and hasattr(
                 prop, "user_quantile_indices"
             ):
-                if isinstance(self.likelihood, QuantileRegression):
-                    user_quantiles = [float(q) for q in self.likelihood.quantiles]
-                    prop.user_quantile_indices = self._match_quantile_indices(
-                        user_quantiles, pretrained_quantiles, offset=q_offset
-                    )
-                elif self.likelihood is None:
-                    median_q = (
-                        [0.5]
-                        if any(
-                            math.isclose(q, 0.5, abs_tol=1e-6)
-                            for q in pretrained_quantiles
-                        )
-                        else [pretrained_quantiles[len(pretrained_quantiles) // 2]]
-                    )
-                    prop.user_quantile_indices = self._match_quantile_indices(
-                        median_q, pretrained_quantiles, offset=q_offset
-                    )
+                prop.user_quantile_indices = matched_q_indices
 
         forecast_model = getattr(self, "forecast_model", None)
         if forecast_model is not None:
@@ -1039,8 +1204,13 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
         has_ft_likelihood = (
             getattr(self.propagator, "_finetuning_likelihood", None) is not None
         )
-        if self.training or (
-            getattr(self, "_in_validation", False) and has_ft_likelihood
+        can_use_train_stage = (
+            not hasattr(self.propagator, "_finetuning_quantile_indices")
+            or self.propagator._finetuning_quantile_indices is not None
+        )
+        if can_use_train_stage and (
+            self.training
+            or (getattr(self, "_in_validation", False) and has_ft_likelihood)
         ):
             stage = ModuleStage.TRAIN
         elif getattr(self, "_in_validation", False):
@@ -1209,28 +1379,93 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
         past_cov = parsed["past_cov"]
         hist_fut_cov = parsed["hist_fut_cov"]
         fut_cov = parsed["fut_cov"]
+        feat_dyn = parsed.get("feat_dyn")
         static_cov = parsed["static_cov"]
+
+        future_target = parsed.get("future_target")
+        target_future_len = (
+            int(future_target.shape[1])
+            if future_target is not None
+            else self.output_chunk_length
+        )
+        n_chunks = max(1, math.ceil(target_future_len / self.output_chunk_length))
 
         step_outputs: List[torch.Tensor] = []
         for b in range(batch_size):
-            step_out = self._call_propagator(
-                past_target=cur_context,
-                past_cov=past_cov[b : b + 1] if past_cov is not None else None,
-                hist_fut_cov=(
-                    hist_fut_cov[b : b + 1] if hist_fut_cov is not None else None
-                ),
-                fut_cov=fut_cov[b : b + 1] if fut_cov is not None else None,
-                static_cov=static_cov[b : b + 1] if static_cov is not None else None,
-                future_target=None,
+            b_past_cov = past_cov[b : b + 1] if past_cov is not None else None
+            b_hist_fut_cov = (
+                hist_fut_cov[b : b + 1] if hist_fut_cov is not None else None
             )
-            step_outputs.append(step_out)
+            b_fut_cov = fut_cov[b : b + 1] if fut_cov is not None else None
+            b_feat_dyn = feat_dyn[b : b + 1] if feat_dyn is not None else None
+            b_static_cov = (
+                static_cov[b : b + 1] if static_cov is not None else None
+            )
 
-            step_sample = self.prop_sample(step_out.clone()).to(
-                device=cur_context.device, dtype=cur_context.dtype
-            )
-            cur_context = torch.cat([cur_context, step_sample], dim=1)[
-                :, -self.input_chunk_length :, :
-            ]
+            if n_chunks == 1:
+                step_out = self._call_propagator(
+                    past_target=cur_context,
+                    past_cov=b_past_cov,
+                    hist_fut_cov=b_hist_fut_cov,
+                    fut_cov=b_fut_cov,
+                    static_cov=b_static_cov,
+                    future_target=None,
+                )
+                step_outputs.append(step_out)
+
+                step_sample = self.prop_sample(step_out.clone()).to(
+                    device=cur_context.device, dtype=cur_context.dtype
+                )
+                cur_context = torch.cat([cur_context, step_sample], dim=1)[
+                    :, -self.input_chunk_length :, :
+                ]
+            else:
+                sample_chunks: List[torch.Tensor] = []
+                for chunk_idx in range(n_chunks):
+                    t_offset = chunk_idx * self.output_chunk_length
+                    c_past_cov = (
+                        self._slice_or_pad_cov(
+                            b_past_cov, t_offset, self.input_chunk_length
+                        )
+                        if b_past_cov is not None
+                        else None
+                    )
+                    if b_feat_dyn is not None:
+                        c_hist_fut_cov = self._slice_or_pad_cov(
+                            b_feat_dyn, t_offset, self.input_chunk_length
+                        )
+                        c_fut_cov = self._slice_or_pad_cov(
+                            b_feat_dyn,
+                            t_offset + self.input_chunk_length,
+                            self.output_chunk_length,
+                        )
+                    else:
+                        c_hist_fut_cov = b_hist_fut_cov
+                        c_fut_cov = b_fut_cov
+
+                    chunk_out = self._call_propagator(
+                        past_target=cur_context,
+                        past_cov=c_past_cov,
+                        hist_fut_cov=c_hist_fut_cov,
+                        fut_cov=c_fut_cov,
+                        static_cov=b_static_cov,
+                        future_target=None,
+                    )
+                    sample_chunks.append(chunk_out)
+
+                    chunk_sample = self.prop_sample(chunk_out.clone()).to(
+                        device=cur_context.device, dtype=cur_context.dtype
+                    )
+                    remaining = target_future_len - t_offset
+                    advance_steps = min(self.output_chunk_length, remaining)
+                    cur_context = torch.cat(
+                        [cur_context, chunk_sample[:, :advance_steps, :]], dim=1
+                    )[:, -self.input_chunk_length :, :]
+
+                sample_out = torch.cat(sample_chunks, dim=1)[
+                    :, :target_future_len, ...
+                ]
+                step_outputs.append(sample_out)
 
         self._rollout_context = cur_context.detach()
         return torch.cat(step_outputs, dim=0)
@@ -1356,14 +1591,16 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
             self.propagator.reset_cell_state()
 
         prop_sample = self.prop_sample(prop_out.clone())
+        latent_out = past_target
         if self.normIn:
             prop_sample = self._denormalize_tensor(prop_sample)
+            latent_out = self._denormalize_tensor(past_target)
 
         meta: Dict[str, Any] = {
             "prop_out": prop_out,
             "future_target": future_target,
         }
-        return prop_sample, past_target, meta
+        return prop_sample, latent_out, meta
 
     # ------------------------------------------------------------------
     # Losses & Metrics
@@ -1515,7 +1752,11 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
                 f"Unknown keys in inference settings: {unknown_keys}. "
                 f"Allowed keys are: {allowed_keys}"
             )
-        if "predict_steps" in kwargs and int(kwargs["predict_steps"]) <= 0:
+        if (
+            "predict_steps" in kwargs
+            and kwargs["predict_steps"] is not None
+            and int(kwargs["predict_steps"]) <= 0
+        ):
             self.raise_error(
                 f"predict_steps must be a positive integer. "
                 f"Got predict_steps={kwargs['predict_steps']}."
@@ -1550,10 +1791,8 @@ class DartsForecastingModel(AutoregressivePropagatorBase):
             ``inference_settings``).
         """
         data, _ = self._batch_split(batch)
-        if "predict_steps" not in self.inference_settings:
+        if self.inference_settings.get("predict_steps") is None:
             point_pred, past_target, meta = self(data)
-            if self.normIn:
-                past_target = self._denormalize_tensor(past_target)
             result = {
                 "point_prediction": point_pred,
                 "past_target": past_target,

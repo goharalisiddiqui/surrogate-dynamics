@@ -19,6 +19,31 @@ _ELEMENT_SYMBOLS: Dict[int, str] = {
 }
 
 
+def _is_multispecies_decoder(dec: Any) -> bool:
+    """Return ``True`` if ``dec`` exposes multi-species topology metadata."""
+    if dec is None:
+        return False
+    if bool(getattr(dec, "is_multispecies", False)):
+        return True
+    for attr in ("species_bond_index", "species_angle_index", "species_torsion_index"):
+        table = getattr(dec, attr, None)
+        if isinstance(table, dict) and len(table) > 1:
+            return True
+    return False
+
+
+def _is_multispecies_aligner(aligner: Any) -> bool:
+    """Return ``True`` if ``aligner`` holds multi-species permutation tables."""
+    if aligner is None:
+        return False
+    if bool(getattr(aligner, "is_multispecies", False)):
+        return True
+    sp_counts = getattr(aligner, "species_num_automorphisms", None)
+    if isinstance(sp_counts, dict) and len(sp_counts) > 1:
+        return True
+    return False
+
+
 def resolve_species_topology_indices(
     embedding_model: Any,
     species_id: Optional[int] = None,
@@ -30,7 +55,9 @@ def resolve_species_topology_indices(
     embedding_model : Any
         Encoder-decoder model (e.g. ``BondGraphEncoderDecoder``) or ``None``.
     species_id : int, optional
-        Species identifier for multi-species decoders.
+        Species identifier for multi-species decoders. When ``None`` on a
+        multi-species decoder, returns ``{}`` instead of falling back to
+        Species 0 metadata.
 
     Returns
     -------
@@ -45,7 +72,9 @@ def resolve_species_topology_indices(
         return {}
 
     out: Dict[str, List[List[int]]] = {}
-    if getattr(dec, "is_multispecies", False) and species_id is not None:
+    if _is_multispecies_decoder(dec):
+        if species_id is None:
+            return {}
         sid = int(species_id)
         for key, attr in (
             ("bonds", "species_bond_index"),
@@ -79,7 +108,9 @@ def resolve_species_atomic_numbers(
     embedding_model : Any
         Encoder-decoder model (e.g. ``BondGraphEncoderDecoder``) or ``None``.
     species_id : int, optional
-        Species identifier for multi-species decoders.
+        Species identifier for multi-species decoders. When ``None`` on a
+        multi-species decoder, returns ``None`` instead of falling back to
+        Species 0 metadata.
 
     Returns
     -------
@@ -93,10 +124,15 @@ def resolve_species_atomic_numbers(
         return None
 
     tmpl_x = None
-    if species_id is not None and hasattr(dec, f"template_x_sp_{int(species_id)}"):
-        tmpl_x = getattr(dec, f"template_x_sp_{int(species_id)}")
-    elif hasattr(dec, "template_x"):
-        tmpl_x = getattr(dec, "template_x")
+    if _is_multispecies_decoder(dec):
+        if species_id is None:
+            return None
+        tmpl_x = getattr(dec, f"template_x_sp_{int(species_id)}", None)
+    else:
+        if species_id is not None and hasattr(dec, f"template_x_sp_{int(species_id)}"):
+            tmpl_x = getattr(dec, f"template_x_sp_{int(species_id)}")
+        elif hasattr(dec, "template_x"):
+            tmpl_x = getattr(dec, "template_x")
     if tmpl_x is None:
         return None
 
@@ -293,30 +329,38 @@ def get_species_coord_permutations(
     if embedding_model is None:
         return None
 
+    dec = getattr(embedding_model, "decoder_net", None)
     aligner = getattr(embedding_model, "automorphism_aligner", None)
+    is_ms = _is_multispecies_decoder(dec) or _is_multispecies_aligner(aligner)
+    if is_ms and species_id is None:
+        return None
+
     if aligner is not None:
         if species_id is not None and hasattr(aligner, "_get_species_perms"):
             perms = aligner._get_species_perms(int(species_id))
-            if perms is not None and perms["bond_perm"].shape[0] > 1:
+            if perms is not None:
+                if perms["bond_perm"].shape[0] > 1:
+                    return {
+                        "bonds": perms["bond_perm"].detach().cpu().numpy(),
+                        "angles": perms["angle_perm"].detach().cpu().numpy(),
+                        "dihedrals": perms["torsion_perm"].detach().cpu().numpy(),
+                    }
+                return None
+        if not is_ms:
+            def_bond = getattr(aligner, "_default_bond_perm", None)
+            def_angle = getattr(aligner, "_default_angle_perm", None)
+            def_torsion = getattr(aligner, "_default_torsion_perm", None)
+            if (
+                def_bond is not None
+                and def_angle is not None
+                and def_torsion is not None
+                and def_bond.shape[0] > 1
+            ):
                 return {
-                    "bonds": perms["bond_perm"].detach().cpu().numpy(),
-                    "angles": perms["angle_perm"].detach().cpu().numpy(),
-                    "dihedrals": perms["torsion_perm"].detach().cpu().numpy(),
+                    "bonds": def_bond.detach().cpu().numpy(),
+                    "angles": def_angle.detach().cpu().numpy(),
+                    "dihedrals": def_torsion.detach().cpu().numpy(),
                 }
-        def_bond = getattr(aligner, "_default_bond_perm", None)
-        def_angle = getattr(aligner, "_default_angle_perm", None)
-        def_torsion = getattr(aligner, "_default_torsion_perm", None)
-        if (
-            def_bond is not None
-            and def_angle is not None
-            and def_torsion is not None
-            and def_bond.shape[0] > 1
-        ):
-            return {
-                "bonds": def_bond.detach().cpu().numpy(),
-                "angles": def_angle.detach().cpu().numpy(),
-                "dihedrals": def_torsion.detach().cpu().numpy(),
-            }
 
     topo = resolve_species_topology_indices(embedding_model, species_id)
     z_list = resolve_species_atomic_numbers(embedding_model, species_id)

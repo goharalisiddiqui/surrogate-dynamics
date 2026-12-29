@@ -32,11 +32,20 @@ class TransferOperatorPlotter(BaseTestPlotter):
           timescales. When ``center_data=True``, the constant stationary mode is
           already projected out by mean-centering, so $\lambda_0$ is only skipped
           if $|\lambda_0| \approx 1$.
+        - ``regularization`` (float, default 0.0): Ridge regularization strength
+          scaled to normalized covariance $C_0$ (i.e. ``n_pairs * reg`` in raw
+          snapshot SVD form).
+        - ``reversible`` (bool, default False): When ``True``, estimates the
+          TICA-like symmetrized transfer operator using
+          $C_0^{\mathrm{sym}} = \frac{1}{2}(X_t^T X_t + X_{t+\tau}^T X_{t+\tau}) / N$
+          and $C_\tau^{\mathrm{sym}} = \frac{1}{2}(C_\tau + C_\tau^T)$, yielding
+          strictly real eigenvalues.
     kwargs : dict
         Additional keyword arguments forwarded to :class:`BaseTestPlotter`.
     """
 
     _IDENTIFIER = "TRANSFER_OPERATOR"
+    _PRESERVE_SEQUENCE_DIM: bool = True
     _OPTIONAL_ARGS = BaseTestPlotter._OPTIONAL_ARGS.copy()
     _OPTIONAL_ARGS.update({
         "lag": 1,
@@ -45,6 +54,7 @@ class TransferOperatorPlotter(BaseTestPlotter):
         "center_data": False,
         "skip_stationary_mode": True,
         "regularization": 0.0,
+        "reversible": False,
     })
 
     def collection_list(self) -> List[str]:
@@ -143,6 +153,70 @@ class TransferOperatorPlotter(BaseTestPlotter):
             )
         return x_t, x_t1
 
+    @staticmethod
+    def _symmetric_whitening(c0_sym: np.ndarray, reg: float) -> np.ndarray:
+        """
+        Compute the whitening factor ``W`` such that ``W @ W.T = (c0_sym + reg * I)^+``.
+
+        Parameters
+        ----------
+        c0_sym : numpy.ndarray
+            Symmetric positive semi-definite instantaneous covariance matrix.
+        reg : float
+            Non-negative ridge regularization parameter.
+
+        Returns
+        -------
+        numpy.ndarray
+            Whitening matrix ``W`` of shape ``(D, rank)``.
+        """
+        c0_s = 0.5 * (c0_sym + c0_sym.T)
+        eigvals, eigvecs = np.linalg.eigh(c0_s)
+        eigvals_reg = eigvals + max(0.0, float(reg))
+        scale = float(np.max(eigvals_reg)) if eigvals_reg.size > 0 else 0.0
+        tol = max(1e-12 * max(scale, 1.0), 1e-15)
+        keep = eigvals_reg > tol
+        if not np.any(keep):
+            return np.zeros((c0_s.shape[0], 0), dtype=np.float64)
+        return eigvecs[:, keep] / np.sqrt(eigvals_reg[keep])[np.newaxis, :]
+
+    @staticmethod
+    def _deduplicate_conjugate_pairs(eigenvalues: np.ndarray) -> np.ndarray:
+        """
+        Collapse complex conjugate eigenvalue pairs ``(a + bi, a - bi)`` into a
+        single representative mode while preserving descending magnitude order.
+
+        Parameters
+        ----------
+        eigenvalues : numpy.ndarray
+            1-D array of complex or real eigenvalues sorted descending by ``|lambda|``.
+
+        Returns
+        -------
+        numpy.ndarray
+            1-D array of unique eigenvalues with duplicate conjugates removed.
+        """
+        evals = np.asarray(eigenvalues)
+        n = len(evals)
+        if n <= 1:
+            return evals
+        consumed = np.zeros(n, dtype=bool)
+        kept: List[Any] = []
+        for i in range(n):
+            if consumed[i]:
+                continue
+            lam = evals[i]
+            kept.append(lam)
+            if abs(float(np.imag(lam))) > 1e-9:
+                conj_lam = np.conj(lam)
+                for j in range(i + 1, n):
+                    if not consumed[j] and np.isclose(
+                        evals[j], conj_lam, atol=1e-7, rtol=1e-6
+                    ):
+                        consumed[j] = True
+                        break
+        return np.asarray(kept)
+
     def _compute_transfer_matrix(
         self, trajectory: np.ndarray, lag: int
     ) -> Tuple[np.ndarray, np.ndarray]:
@@ -151,6 +225,11 @@ class TransferOperatorPlotter(BaseTestPlotter):
         least squares on lagged pairs ``(X_t, X_{t+lag})`` without squaring the
         condition number via normal equations ``X_t^T X_t``.
 
+        Ridge regularization is scaled by ``n_pairs`` so ``regularization`` acts
+        consistently on the normalized covariance ``C_0 = (X_t^T X_t) / n_pairs``.
+        When ``self.reversible=True``, returns the symmetrized TICA-like operator
+        ``(C_0^sym + reg I)^+ C_tau^sym``.
+
         Returns
         -------
         tuple of (numpy.ndarray, numpy.ndarray)
@@ -158,10 +237,19 @@ class TransferOperatorPlotter(BaseTestPlotter):
             matrix used to verify stationary-mode eigenvectors.
         """
         x_t, x_t1 = self._extract_lagged_pairs(trajectory, lag)
+        n_pairs = int(x_t.shape[0])
         reg = float(getattr(self, "regularization", 0.0) or 0.0)
+        if bool(getattr(self, "reversible", False)):
+            inv_n = 1.0 / float(n_pairs)
+            c0_sym = 0.5 * inv_n * (x_t.T @ x_t + x_t1.T @ x_t1)
+            c_tau_sym = 0.5 * inv_n * (x_t.T @ x_t1 + x_t1.T @ x_t)
+            w_mat = self._symmetric_whitening(c0_sym, reg)
+            k_mat = (w_mat @ w_mat.T) @ c_tau_sym
+            return k_mat, x_t
+
         if reg > 0.0:
             u, s, vt = np.linalg.svd(x_t, full_matrices=False)
-            filt = s / (s**2 + reg)
+            filt = s / (s**2 + float(n_pairs) * reg)
             k_mat = (vt.T * filt[np.newaxis, :]) @ (u.T @ x_t1)
         else:
             k_mat, _, _, _ = np.linalg.lstsq(x_t, x_t1, rcond=None)
@@ -195,6 +283,11 @@ class TransferOperatorPlotter(BaseTestPlotter):
         Estimate the transfer matrix at ``lag``, compute sorted eigenvalues and
         eigenvectors, and calculate implied timescales.
 
+        Complex conjugate eigenvalue pairs are deduplicated when computing
+        implied timescales, and negative real eigenvalues (``lambda < 0``,
+        period-2 alternating oscillations) as well as unstable modes
+        (``|lambda| > 1``) are flagged as ``np.nan`` with a warning.
+
         Parameters
         ----------
         trajectory : numpy.ndarray
@@ -205,11 +298,13 @@ class TransferOperatorPlotter(BaseTestPlotter):
         Returns
         -------
         tuple of (numpy.ndarray, numpy.ndarray, numpy.ndarray)
-            - ``eigenvalues``: Complex eigenvalues sorted descending by magnitude.
+            - ``eigenvalues``: Eigenvalues sorted descending by magnitude
+              (strictly real when ``reversible=True``).
             - ``eigenvectors``: Corresponding column eigenvectors.
             - ``its``: Implied timescales in units of trajectory frames
               (``np.inf`` for unit eigenvalues, ``np.nan`` for unstable modes
-              with ``|lambda| > 1``, ``0.0`` for zero eigenvalues).
+              with ``|lambda| > 1`` or negative real eigenvalues ``lambda < 0``,
+              ``0.0`` for zero eigenvalues).
 
         Raises
         ------
@@ -220,8 +315,42 @@ class TransferOperatorPlotter(BaseTestPlotter):
         if lag_int <= 0:
             self.raise_error(f"'lag' must be a positive integer, got {lag}.")
 
-        transfer_matrix, x_t = self._compute_transfer_matrix(trajectory, lag=lag_int)
-        eigenvalues, eigenvectors = np.linalg.eig(transfer_matrix)
+        if bool(getattr(self, "reversible", False)):
+            x_t, x_t1 = self._extract_lagged_pairs(trajectory, lag_int)
+            n_pairs = int(x_t.shape[0])
+            dim = int(x_t.shape[1])
+            reg = float(getattr(self, "regularization", 0.0) or 0.0)
+            inv_n = 1.0 / float(n_pairs)
+            c0_sym = 0.5 * inv_n * (x_t.T @ x_t + x_t1.T @ x_t1)
+            c_tau_sym = 0.5 * inv_n * (x_t.T @ x_t1 + x_t1.T @ x_t)
+            w_mat = self._symmetric_whitening(c0_sym, reg)
+            rank = w_mat.shape[1]
+            if rank > 0:
+                m_sym = w_mat.T @ c_tau_sym @ w_mat
+                m_sym = 0.5 * (m_sym + m_sym.T)
+                evals_sub, evecs_sub = np.linalg.eigh(m_sym)
+                evecs_full = w_mat @ evecs_sub
+                norms = np.linalg.norm(evecs_full, axis=0, keepdims=True)
+                evecs_full = np.where(norms > 1e-15, evecs_full / np.maximum(norms, 1e-15), 0.0)
+            else:
+                evals_sub = np.empty((0,), dtype=np.float64)
+                evecs_full = np.empty((dim, 0), dtype=np.float64)
+            if rank < dim:
+                pad_n = dim - rank
+                eigenvalues = np.concatenate(
+                    [evals_sub, np.zeros(pad_n, dtype=np.float64)]
+                )
+                eigenvectors = np.concatenate(
+                    [evecs_full, np.zeros((dim, pad_n), dtype=np.float64)], axis=1
+                )
+            else:
+                eigenvalues = evals_sub
+                eigenvectors = evecs_full
+        else:
+            transfer_matrix, x_t = self._compute_transfer_matrix(
+                trajectory, lag=lag_int
+            )
+            eigenvalues, eigenvectors = np.linalg.eig(transfer_matrix)
 
         order = np.argsort(np.abs(eigenvalues))[::-1]
         eigenvalues = eigenvalues[order]
@@ -242,17 +371,25 @@ class TransferOperatorPlotter(BaseTestPlotter):
             )
 
         evals_for_its = eigenvalues[1:] if drop_leading else eigenvalues
-        mags = np.abs(evals_for_its)
-        its = np.full(len(mags), np.nan, dtype=np.float64)
+        if not bool(getattr(self, "reversible", False)):
+            evals_for_its = self._deduplicate_conjugate_pairs(evals_for_its)
+
+        its = np.full(len(evals_for_its), np.nan, dtype=np.float64)
         n_unstable = 0
-        for idx, mag in enumerate(mags):
+        n_negative_real = 0
+        for idx, lam in enumerate(evals_for_its):
+            mag = float(np.abs(lam))
+            is_real = abs(float(np.imag(lam))) <= 1e-9
             if mag > 1.0 + 1e-9:
                 its[idx] = np.nan
                 n_unstable += 1
-            elif mag >= 1.0 - 1e-12:
-                its[idx] = np.inf
             elif mag <= 1e-12:
                 its[idx] = 0.0
+            elif is_real and float(np.real(lam)) < -1e-12:
+                its[idx] = np.nan
+                n_negative_real += 1
+            elif mag >= 1.0 - 1e-12:
+                its[idx] = np.inf
             else:
                 its[idx] = -float(lag_int) / float(np.log(mag))
 
@@ -260,6 +397,12 @@ class TransferOperatorPlotter(BaseTestPlotter):
             self.log_warn(
                 f"TransferOperatorPlotter detected {n_unstable} unstable mode(s) "
                 f"with |lambda| > 1 at lag={lag_int}; marked implied timescale as NaN."
+            )
+        if n_negative_real > 0:
+            self.log_warn(
+                f"TransferOperatorPlotter detected {n_negative_real} negative real "
+                f"eigenvalue(s) (lambda < 0, alternating period-2 oscillation) at "
+                f"lag={lag_int}; marked implied timescale as NaN."
             )
         return eigenvalues, eigenvectors, its
 
@@ -430,8 +573,13 @@ class TransferOperatorPlotter(BaseTestPlotter):
         for idx, val in enumerate(its[: int(self.n_modes)]):
             if np.isfinite(val):
                 self.set_metric(f"its_mode_{idx + 1}", float(val))
-        if len(eigenvalues) >= 2:
-            gap = float(np.abs(eigenvalues[0]) - np.abs(eigenvalues[1]))
+        unique_evals = (
+            eigenvalues
+            if bool(getattr(self, "reversible", False))
+            else self._deduplicate_conjugate_pairs(eigenvalues)
+        )
+        if len(unique_evals) >= 2:
+            gap = float(np.abs(unique_evals[0]) - np.abs(unique_evals[1]))
             self.set_metric("spectral_gap", gap)
 
         self._plot_eigenvalue_spectrum(eigenvalues)

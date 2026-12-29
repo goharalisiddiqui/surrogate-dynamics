@@ -49,7 +49,7 @@ _BUILTINS = {
 }
 
 for _name, (_source, _attr) in _BUILTINS.items():
-    register("testplotters", _name, _source, _attr, overwrite=True)
+    register("testplotters", _name, _source, _attr)
 
 __getattr__, __dir__ = lazy_exports(
     __name__, {t: f"{m}:{t}" for m, t in _BUILTINS.values()}

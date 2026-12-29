@@ -34,7 +34,7 @@ jobs:
       - name: Lint & type-check repository
         run: |
           ruff check surrogate_dynamics tests
-          mypy --follow-imports=silent surrogate_dynamics/predictor.py surrogate_dynamics/topology_utils.py surrogate_dynamics/finetuning/lora.py surrogate_dynamics/cli.py surrogate_dynamics/utils.py surrogate_dynamics/likelihoods/resolver.py surrogate_dynamics/likelihoods/variance_stats.py
+          mypy --follow-imports=silent surrogate_dynamics/predictor.py surrogate_dynamics/topology_utils.py surrogate_dynamics/finetuning/lora.py surrogate_dynamics/cli.py surrogate_dynamics/utils.py surrogate_dynamics/trainer.py surrogate_dynamics/tester.py surrogate_dynamics/prepare_dmod.py surrogate_dynamics/likelihoods/resolver.py surrogate_dynamics/likelihoods/variance_stats.py surrogate_dynamics/likelihoods/modified_gaussian.py surrogate_dynamics/likelihoods/modified_quantile.py surrogate_dynamics/propagators/ttm/revisions.py
 
       - name: Run interface contract tests
         run: |
