@@ -34,7 +34,7 @@ jobs:
       - name: Install dependencies (CPU PyTorch + dev)
         run: |
           python -m pip install --upgrade pip
-          pip install "torch>=2.5.0,<3.0.0" --index-url https://download.pytorch.org/whl/cpu
+          pip install "torch>=2.5.0,<2.16.0" --index-url https://download.pytorch.org/whl/cpu
           pip install --no-cache-dir -e ".[dev]"
 
       - name: Lint & type-check repository
